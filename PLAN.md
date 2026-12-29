@@ -17,6 +17,12 @@ It is worth continuing after phase 7 when the pauses or the total time are about
 30 % better than libgc and memory is not clearly worse. Then: Linux arm64,
 macOS. Windows keeps libgc.
 
+For phase 2: when `is_gc_required` says yes, MMTk drops the reservation and
+tries again inside the same allocation, so the limit has to be decided in the
+trigger, and `with_room_for_large` goes away or shrinks. `will_oom_on_alloc`
+compares with 1 TB and not with the limit of the program, so the binding keeps
+its own check for a request that can never fit.
+
 ## What MMTk gives, and what it does not
 
 Read in the source of `mmtk` 0.33.0. Nothing there makes the idea fail.

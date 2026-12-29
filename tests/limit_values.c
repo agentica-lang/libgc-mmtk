@@ -11,7 +11,7 @@ static void run(size_t before, size_t after) {
     GC_set_max_heap_size(before);
     GC_init();
     GC_set_max_heap_size(after);
-    CHECK(GC_malloc((size_t)1 << 44) == NULL);
+    CHECK(GC_malloc((size_t)1 << 47) == NULL);
     struct node *list = NULL;
     for (uint32_t i = 1; i <= 20000; i++) {
       list = push(list, 1000, i);

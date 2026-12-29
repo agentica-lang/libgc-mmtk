@@ -1,17 +1,19 @@
 //! The limit of the heap. MMTk can only answer a full heap with a collection, so while there is none the binding
 //! refuses the allocation itself.
 //!
-//! Large objects never pass the limit. Small ones share blocks of 32 KB, and pass it by the last blocks that the
-//! threads took.
+//! The heap can pass the limit by the last blocks of 32 KB that the threads took for small objects, and by the
+//! metadata of the last large objects, about 1/64 of their size.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use mmtk::MMTK;
 use mmtk::plan::Plan;
 use mmtk::util::constants::BYTES_IN_PAGE;
 use mmtk::util::heap::{GCTriggerPolicy, SpaceStats};
 use mmtk::util::os::{OS, OSMemory};
+use mmtk::vm::VMBinding;
 
 use crate::vm::Gc;
 
@@ -59,25 +61,40 @@ pub fn has_room_for_small(mmtk: &MMTK<Gc>) -> bool {
     !full
 }
 
-/// Runs `alloc` if the object fits. The pages are pending from the check until MMTk counts them (`Trigger`), so
-/// two threads cannot take the same room.
+/// Runs `alloc` if the object fits. Its pages are pending from the check until MMTk counts them (`Trigger`), so two
+/// threads cannot take the same room.
 pub fn with_room_for_large<T>(
     mmtk: &MMTK<Gc>,
     bytes: usize,
     alloc: impl FnOnce() -> T,
 ) -> Option<T> {
-    let pages = bytes.div_ceil(BYTES_IN_PAGE);
+    // What MMTk asks for: it may have to move the start to align it.
+    let pages = (bytes + Gc::MAX_ALIGNMENT - Gc::MIN_ALIGNMENT).div_ceil(BYTES_IN_PAGE);
+    while !try_reserve(mmtk, pages)? {
+        std::thread::yield_now();
+    }
+    let result = alloc();
+    settle_pending();
+    Some(result)
+}
+
+/// None: there is no room. False: there may be, when MMTk has counted the pending pages of other threads.
+fn try_reserve(mmtk: &MMTK<Gc>, pages: usize) -> Option<bool> {
+    static CHECK: Mutex<()> = Mutex::new(());
+    let _guard = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
     let max = max_pages();
-    if pages > max {
+    // Pending before reserved: pages that move from one to the other meanwhile count twice, never zero times.
+    let pending = PENDING.load(Ordering::SeqCst);
+    let wanted = mmtk.get_plan().get_reserved_pages() + pages;
+    if wanted > max {
         return None;
     }
-    PENDING_HERE.set(pages);
-    // Pending before reserved: pages that move from one to the other meanwhile count twice, never zero times.
-    let pending = PENDING.fetch_add(pages, Ordering::SeqCst) + pages;
-    let fits = mmtk.get_plan().get_reserved_pages() + pending <= max;
-    let result = fits.then(alloc);
-    settle_pending();
-    result
+    let fits = wanted + pending <= max;
+    if fits {
+        PENDING_HERE.set(pages);
+        PENDING.fetch_add(pages, Ordering::SeqCst);
+    }
+    Some(fits)
 }
 
 fn settle_pending() {

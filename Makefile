@@ -38,7 +38,7 @@ build/libgc-test/%: tests/%.c $(HEADERS)
 	$(CC) $(C_FLAGS) $< $$(pkg-config --cflags --libs bdw-gc) -lpthread -o $@
 
 test: $(TESTS:%=build/test/%) $(OWN_TESTS:%=build/test/%) $(TESTS:%=build/libgc-test/%)
-	@for t in $^; do timeout 120 $$t && echo "ok $$t" || { echo "FAILED $$t"; exit 1; }; done
+	@for t in $^; do timeout 120 $$t 2> $$t.err && echo "ok $$t" || { tail -20 $$t.err; echo "FAILED $$t"; exit 1; }; done
 
 lint:
 	$(CARGO) fmt --manifest-path binding/Cargo.toml --check
