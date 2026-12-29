@@ -1,0 +1,60 @@
+# make              build/libgc-mmtk.a: the C API and the binding in one archive
+# make test         the tests, with this library and with the libgc of the system
+# make lint         cargo fmt and clippy
+# make cchecker     cchecker over every C file (needs agentica 0.31 or later, gcc, clang and clang-tidy)
+
+CFLAGS ?= -O2 -g
+C_FLAGS := -std=c11 -Wall -Wextra -Werror $(CFLAGS)
+CARGO := CARGO_TARGET_DIR=$(CURDIR)/build/cargo cargo
+MANIFEST := --locked --manifest-path binding/Cargo.toml
+
+LIB := build/libgc-mmtk.a
+LIBS := -lpthread -ldl -lm
+TESTS := alloc limit threads
+C_SOURCES := src/gc.c $(TESTS:%=tests/%.c)
+HEADERS := $(wildcard include/*.h src/*.h tests/*.h)
+
+.PHONY: all test lint cchecker cchecker-clone
+all: $(LIB)
+
+build/gc.o: src/gc.c $(HEADERS)
+	@mkdir -p build
+	$(CC) $(C_FLAGS) -Iinclude -c $< -o $@
+
+$(LIB): build/gc.o $(wildcard binding/src/*.rs) binding/Cargo.toml binding/Cargo.lock
+	$(CARGO) build $(MANIFEST) --release
+	cp build/cargo/release/libgcmmtk.a $@.tmp
+	$(AR) rs $@.tmp build/gc.o
+	mv $@.tmp $@
+
+build/test-%: tests/%.c $(HEADERS) $(LIB)
+	$(CC) $(C_FLAGS) -Iinclude $< $(LIB) $(LIBS) -o $@
+
+build/libgc-test-%: tests/%.c $(HEADERS)
+	@mkdir -p build
+	$(CC) $(C_FLAGS) $< $$(pkg-config --cflags --libs bdw-gc) -lpthread -o $@
+
+test: $(TESTS:%=build/test-%) $(TESTS:%=build/libgc-test-%)
+	@for t in $^; do timeout 120 $$t && echo "ok $$t" || { echo "FAILED $$t"; exit 1; }; done
+
+lint:
+	$(CARGO) fmt --manifest-path binding/Cargo.toml --check
+	$(CARGO) clippy $(MANIFEST) --release -- -D warnings
+
+# An existing clone is trusted by its path: change the version and the commit together.
+AGENTICA ?= agentica
+CCHECKER_VERSION := 0.9.1
+CCHECKER_COMMIT := e9700e9e9e353c923f15ca1d5f19d70afd84c937
+CCHECKER_DIR := build/cchecker/$(CCHECKER_VERSION)
+CCHECKER_FLAGS ?=
+
+$(CCHECKER_DIR)/cchecker.agc:
+	@mkdir -p build/cchecker
+	git -c advice.detachedHead=false clone --quiet --depth 1 --branch $(CCHECKER_VERSION) https://github.com/agentica-lang/cchecker $(CCHECKER_DIR)
+
+cchecker-clone: $(CCHECKER_DIR)/cchecker.agc
+	@[ "$$(git -C $(CCHECKER_DIR) rev-parse HEAD)" = "$(CCHECKER_COMMIT)" ] || { echo "cchecker $(CCHECKER_VERSION) is not commit $(CCHECKER_COMMIT)" >&2; exit 1; }
+
+# Every header is included by one of these files, and a finding in it shows there.
+cchecker: cchecker-clone
+	$(AGENTICA) $(CCHECKER_DIR)/cchecker.agc $(CCHECKER_FLAGS) $(C_SOURCES) -- -std=c11 -Iinclude

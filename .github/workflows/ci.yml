@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgc-dev pkg-config
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            build/cargo
+          key: cargo-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('binding/Cargo.lock') }}
+      - run: make
+      - run: make test
+      - run: make lint
+
+  cchecker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AGENTICA_VERSION: 0.50.1
+      AGENTICA_SHA256: 2a3b23c1f16a0d365d50a3a70a7b853b0c2ee91b04c482fa48a136f95b92891b
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-14 clang-19 clang-tidy-19
+      - name: Install the pinned Agentica, which runs cchecker
+        run: |
+          name="agentica-$AGENTICA_VERSION-linux-x86_64"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.gz" "https://github.com/agentica-lang/agentica/releases/download/$AGENTICA_VERSION/$name.tar.gz"
+          echo "$AGENTICA_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/agentica"
+          tar xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP/agentica" --strip-components=1
+      - run: make cchecker AGENTICA="$RUNNER_TEMP/agentica/bin/agentica" CCHECKER_FLAGS="--gcc gcc-14 --clang clang-19 --clang-tidy clang-tidy-19"

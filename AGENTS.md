@@ -1,10 +1,12 @@
 # libgc-mmtk
 
 The API of libgc on top of MMTk: a C part (`include/`, `src/`) and a Rust
-part, the MMTk binding.
+part, the MMTk binding (`binding/`). The Makefile lists the commands; run
+`make test`, `make lint` and `make cchecker` before a commit.
 
 ## Rules
 
+- A test uses only `gc.h` and passes with libgc too.
 - [cchecker](https://github.com/agentica-lang/cchecker) checks every C file, in
   CI too, from the first one. A finding is fixed, or silenced beside the code
   with the reason.

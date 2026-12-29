@@ -1,0 +1,26 @@
+[package]
+name = "gcmmtk"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+# immix_non_moving: C programs hold addresses, so no object may move.
+# vo_bit: tells whether a word points to an object, and to which one.
+mmtk = { version = "=0.33.0", default-features = false, features = ["immix_non_moving", "vo_bit"] }
+
+# lto: MMTk calls the binding through traits. abort: a panic must not cross into C.
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

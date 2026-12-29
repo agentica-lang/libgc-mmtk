@@ -3,8 +3,18 @@
 An experiment: the API of the [Boehm collector](https://github.com/bdwgc/bdwgc)
 (libgc) for C programs, on top of [MMTk](https://github.com/mmtk/mmtk-core).
 
-**Nothing works yet.** This repository starts with a small spike, to learn
-whether it is worth building.
+**It allocates and never collects yet.** This repository starts with a small
+spike, to learn whether it is worth building. [PLAN.md](PLAN.md) has the phases.
+
+## Build
+
+`make` builds `build/libgc-mmtk.a`. It needs a C compiler and Rust.
+
+```sh
+cc -Iinclude program.c build/libgc-mmtk.a -lpthread -ldl -lm
+```
+
+`make test` runs each test with this library and with the libgc of the system.
 
 ## The spike
 
