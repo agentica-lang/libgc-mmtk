@@ -17,8 +17,15 @@ It is worth continuing after phase 7 when the pauses or the total time are about
 30 % better than libgc and memory is not clearly worse. Then: Linux arm64,
 macOS. Windows keeps libgc.
 
-**Phases 4 to 7 wait for a decision of the owner**: the advice of phase 3 is to
-stop.
+**Phases 4 to 7 are paused.** The advice of phase 3 is to stop, and the owner
+keeps the work to optimize it further later. When it resumes:
+
+1. A review of the code of phase 3, which was merged without one.
+2. Marking in the binding instead of MMTk's, the largest cost that is left, and
+   the comparison with libgc again.
+3. Only if the numbers then justify threads, and before phase 4: models in Lean
+   of the protocol that stops and resumes the threads, of the lookup of interior
+   pointers and of the memory limit, each compared with the code by tests.
 
 ## Phase 3: the result
 
