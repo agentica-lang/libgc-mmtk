@@ -1,5 +1,6 @@
 # make              build/libgc-mmtk.a: the C API and the binding in one archive
 # make test         the tests, with this library and with the libgc of the system
+# make bench        the programs of bench/ with both libraries, and a table (two minutes)
 # make lint         cargo fmt and clippy
 # make cchecker     cchecker over every C file (needs agentica 0.31 or later, gcc, clang and clang-tidy)
 
@@ -17,10 +18,11 @@ LIBS := -lpthread -ldl -lm
 # The tests in tests/own/ are of what libgc does not promise: they run with this library alone.
 TESTS := $(patsubst tests/%.c,%,$(wildcard tests/*.c))
 OWN_TESTS := $(patsubst tests/%.c,%,$(wildcard tests/own/*.c))
-C_SOURCES := $(wildcard src/*.c tests/*.c tests/own/*.c)
-HEADERS := $(wildcard include/*.h src/*.h tests/*.h)
+BENCHES := $(patsubst bench/%.c,%,$(wildcard bench/*.c))
+C_SOURCES := $(wildcard src/*.c tests/*.c tests/own/*.c bench/*.c)
+HEADERS := $(wildcard include/*.h src/*.h tests/*.h bench/*.h)
 
-.PHONY: all test lint cchecker cchecker-clone
+.PHONY: all test bench bench-programs lint cchecker cchecker-clone
 all: $(LIB)
 
 build/%.o: src/%.c $(HEADERS)
@@ -46,6 +48,21 @@ test: $(TESTS:%=build/test/%) $(OWN_TESTS:%=build/test/%) $(TESTS:%=build/libgc-
 		if timeout 120 $$t 2> $$t.err; then echo "ok $$t"; \
 		else tail -20 $$t.err; echo "FAILED $$t"; failed="$$failed $$t"; fi; \
 	done; if [ -n "$$failed" ]; then echo "failed tests:$$failed"; exit 1; fi
+
+build/bench/%: bench/%.c $(HEADERS) $(LIB)
+	@mkdir -p $(@D)
+	$(CC) $(C_FLAGS) -Iinclude $< $(LIB) $(LIBS) -o $@
+
+build/libgc-bench/%: bench/%.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(C_FLAGS) $< $$(pkg-config --cflags --libs bdw-gc) -o $@
+
+bench-programs: $(BENCHES:%=build/bench/%) $(BENCHES:%=build/libgc-bench/%)
+
+# libgc marks with one thread, because the programs have one: the last one is libgc with one for each processor.
+bench: bench-programs
+	@echo "libgc $$(pkg-config --modversion bdw-gc)"
+	@bench/run.py libgc-mmtk=build/bench libgc=build/libgc-bench libgc-threads=build/libgc-bench,BENCH_MARK_THREADS=1
 
 lint:
 	$(CARGO) fmt --manifest-path binding/Cargo.toml --check
