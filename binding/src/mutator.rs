@@ -4,7 +4,6 @@ use std::cell::Cell;
 use std::ptr::null_mut;
 
 use mmtk::memory_manager;
-use mmtk::plan::IMMIX_CONSTRAINTS;
 use mmtk::util::{Address, ObjectReference, OpaquePointer, VMMutatorThread, VMThread};
 use mmtk::{AllocationSemantics, Mutator};
 
@@ -32,7 +31,8 @@ impl Drop for Unbind {
 #[cold]
 fn bind() -> *mut Mutator<Gc> {
     let thread = MUTATOR.with(|cell| OpaquePointer::from_address(Address::from_ref(cell)));
-    let mutator = memory_manager::bind_mutator(heap::get(), VMMutatorThread(VMThread(thread)));
+    let mutator =
+        memory_manager::bind_mutator(&heap::get().mmtk, VMMutatorThread(VMThread(thread)));
     let mutator = Box::into_raw(mutator);
     MUTATOR.set(mutator);
     // This fails when the thread is ending and Unbind already ran: that mutator is never given back.
@@ -46,23 +46,26 @@ pub fn alloc(bytes: usize, pointer_free: bool) -> Option<ObjectReference> {
     if mutator.is_null() {
         mutator = bind();
     }
-    let mmtk = heap::get();
-    let (room, semantics) = if size <= IMMIX_CONSTRAINTS.max_non_los_default_alloc_bytes {
-        (
-            limit::has_room_for_small(mmtk),
-            AllocationSemantics::Default,
-        )
-    } else {
-        (
-            limit::has_room_for_large(mmtk, size),
-            AllocationSemantics::Los,
-        )
-    };
-    if !room {
-        return None;
-    }
     // SAFETY: only this thread has the pointer, `bind` made it, and it lives until the thread ends.
     let mutator = unsafe { &mut *mutator };
+    let heap = heap::get();
+    if size > heap.max_small_bytes {
+        return limit::with_room_for_large(&heap.mmtk, size, || {
+            take(mutator, size, pointer_free, AllocationSemantics::Los)
+        })?;
+    }
+    if !limit::has_room_for_small(&heap.mmtk) {
+        return None;
+    }
+    take(mutator, size, pointer_free, AllocationSemantics::Default)
+}
+
+fn take(
+    mutator: &mut Mutator<Gc>,
+    size: usize,
+    pointer_free: bool,
+    semantics: AllocationSemantics,
+) -> Option<ObjectReference> {
     let start = memory_manager::alloc(
         mutator,
         size,

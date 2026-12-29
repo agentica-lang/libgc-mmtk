@@ -1,16 +1,16 @@
-/* The end of the memory: NULL or what the function of the program returns, and nothing already allocated is lost. */
+/* The end of the memory: NULL or what the function of the program returns, nothing already allocated is lost, and a
+   raised limit gives more memory. */
+#define GC_OOM_FUNC_RETURNS_ALIAS
 #include "check.h"
 
-enum { LIMIT = 64 << 20, NODE = 1000 };
+enum { LIMIT = 16 << 20, NODE = 1000 };
 
 static size_t asked;
 static int fallback;
-/* volatile: gcc takes GC_malloc for a malloc, whose result is never the address of a variable. */
-static void *volatile fallback_address = &fallback;
 
 static void *give_fallback(size_t bytes) {
   asked = bytes;
-  return fallback_address;
+  return &fallback;
 }
 
 static struct node *fill(struct node *list) {
@@ -21,6 +21,11 @@ static struct node *fill(struct node *list) {
     }
     list = node;
   }
+}
+
+static void check_filled(const struct node *list, size_t limit) {
+  size_t bytes = check_list(list) * NODE;
+  CHECK(bytes > limit / 2 && bytes < limit);
 }
 
 int main(void) {
@@ -34,17 +39,18 @@ int main(void) {
   CHECK(GC_malloc(huge - 8) == NULL);
 
   struct node *list = fill(NULL);
-  size_t count = check_list(list);
-  CHECK(count * NODE > LIMIT / 2 && count * NODE < LIMIT);
+  check_filled(list, LIMIT);
+  GC_set_max_heap_size((size_t)LIMIT * 6);
+  list = fill(list);
+  check_filled(list, (size_t)LIMIT * 6);
 
   GC_set_oom_fn(give_fallback);
   CHECK(GC_get_oom_fn() == give_fallback);
-  CHECK(GC_malloc(LIMIT / 2) == fallback_address);
-  CHECK(asked == LIMIT / 2);
+  CHECK(GC_malloc(LIMIT) == &fallback);
+  CHECK(asked == LIMIT);
 
-  GC_set_max_heap_size((size_t)LIMIT * 2);
-  struct node *more = push(list, NODE, 7);
-  CHECK((void *)more != fallback_address);
-  CHECK(check_list(more) == count + 1);
+  GC_set_max_heap_size(0);
+  CHECK(GC_malloc(LIMIT) != &fallback);
+  check_filled(list, (size_t)LIMIT * 6);
   return 0;
 }

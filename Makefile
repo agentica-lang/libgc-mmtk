@@ -4,14 +4,16 @@
 # make cchecker     cchecker over every C file (needs agentica 0.31 or later, gcc, clang and clang-tidy)
 
 CFLAGS ?= -O2 -g
-C_FLAGS := -std=c11 -Wall -Wextra -Werror $(CFLAGS)
+C_FLAGS := -std=gnu11 -Wall -Wextra -Werror $(CFLAGS)
 CARGO := CARGO_TARGET_DIR=$(CURDIR)/build/cargo cargo
 MANIFEST := --locked --manifest-path binding/Cargo.toml
 
 LIB := build/libgc-mmtk.a
 LIBS := -lpthread -ldl -lm
-TESTS := alloc limit threads
-C_SOURCES := src/gc.c $(TESTS:%=tests/%.c)
+# The tests in tests/own/ are of what libgc does not promise: they run with this library alone.
+TESTS := $(patsubst tests/%.c,%,$(wildcard tests/*.c))
+OWN_TESTS := $(patsubst tests/%.c,%,$(wildcard tests/own/*.c))
+C_SOURCES := src/gc.c $(wildcard tests/*.c tests/own/*.c)
 HEADERS := $(wildcard include/*.h src/*.h tests/*.h)
 
 .PHONY: all test lint cchecker cchecker-clone
@@ -27,14 +29,15 @@ $(LIB): build/gc.o $(wildcard binding/src/*.rs) binding/Cargo.toml binding/Cargo
 	$(AR) rs $@.tmp build/gc.o
 	mv $@.tmp $@
 
-build/test-%: tests/%.c $(HEADERS) $(LIB)
-	$(CC) $(C_FLAGS) -Iinclude $< $(LIB) $(LIBS) -o $@
+build/test/%: tests/%.c $(HEADERS) $(LIB)
+	@mkdir -p $(@D)
+	$(CC) $(C_FLAGS) -Iinclude -Itests $< $(LIB) $(LIBS) -o $@
 
-build/libgc-test-%: tests/%.c $(HEADERS)
-	@mkdir -p build
+build/libgc-test/%: tests/%.c $(HEADERS)
+	@mkdir -p $(@D)
 	$(CC) $(C_FLAGS) $< $$(pkg-config --cflags --libs bdw-gc) -lpthread -o $@
 
-test: $(TESTS:%=build/test-%) $(TESTS:%=build/libgc-test-%)
+test: $(TESTS:%=build/test/%) $(OWN_TESTS:%=build/test/%) $(TESTS:%=build/libgc-test/%)
 	@for t in $^; do timeout 120 $$t && echo "ok $$t" || { echo "FAILED $$t"; exit 1; }; done
 
 lint:
@@ -57,4 +60,4 @@ cchecker-clone: $(CCHECKER_DIR)/cchecker.agc
 
 # Every header is included by one of these files, and a finding in it shows there.
 cchecker: cchecker-clone
-	$(AGENTICA) $(CCHECKER_DIR)/cchecker.agc $(CCHECKER_FLAGS) $(C_SOURCES) -- -std=c11 -Iinclude
+	$(AGENTICA) $(CCHECKER_DIR)/cchecker.agc $(CCHECKER_FLAGS) $(C_SOURCES) -- -std=gnu11 -Iinclude -Itests

@@ -14,7 +14,7 @@ spike, to learn whether it is worth building. [PLAN.md](PLAN.md) has the phases.
 cc -Iinclude program.c build/libgc-mmtk.a -lpthread -ldl -lm
 ```
 
-`make test` runs each test with this library and with the libgc of the system.
+`make test` runs the tests with this library and with the libgc of the system.
 
 ## The spike
 

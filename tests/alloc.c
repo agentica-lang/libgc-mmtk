@@ -16,8 +16,9 @@ int main(void) {
   GC_init();
   CHECK(check_list(list) == 1);
 
-  void *empty = GC_malloc(0);
-  void *other = GC_malloc(0);
+  /* volatile: the compiler knows that two results of a malloc differ, and would not compare them. */
+  void *volatile empty = GC_malloc(0);
+  void *volatile other = GC_malloc(0);
   CHECK(empty != NULL && other != NULL && empty != other);
 
   for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
