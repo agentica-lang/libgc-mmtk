@@ -108,6 +108,8 @@ pub fn alloc(bytes: usize, pointer_free: bool) -> Option<ObjectReference> {
 }
 
 fn alloc_large(mine: Mine, size: usize) -> Option<Address> {
+    limit::allocated(size);
+    collect_if_due(mine);
     let large = limit::lock_large();
     if !large.can_have_room(size) {
         return None;
@@ -119,6 +121,12 @@ fn alloc_large(mine: Mine, size: usize) -> Option<Address> {
     // After the collection that it may have started, which forgets the sizes of what it did not see.
     mark::allocated_large(size);
     Some(start)
+}
+
+fn collect_if_due(mut mine: Mine) {
+    if limit::is_due() {
+        memory_manager::gc_poll(heap::get(), mine.get().get_tls());
+    }
 }
 
 /// Tries, collects, and tries again if there may be room. When that fails too there is one more collection, that gives
@@ -174,12 +182,22 @@ fn alloc_small(mut mine: Mine, size: usize) -> Option<Address> {
         let start = memory_manager::alloc(mine.get(), size, align, offset, SMALL);
         return Some(start);
     }
+    collect_if_due(mine);
+    let before = hole(mine.get()).limit;
     // There may always be a hole, and only MMTk knows.
     let may_have_room = || true;
-    if size + object::HEADER_BYTES <= LINE {
-        return collecting(|| slow_alloc(mine, size, SMALL), may_have_room);
-    }
-    collecting(|| alloc_in_hole(mine, size), may_have_room)
+    let start = if size + object::HEADER_BYTES <= LINE {
+        collecting(|| slow_alloc(mine, size, SMALL), may_have_room)
+    } else {
+        collecting(|| alloc_in_hole(mine, size), may_have_room)
+    };
+    let hole = hole(mine.get());
+    limit::allocated(if hole.limit == before {
+        size
+    } else {
+        hole.limit - hole.cursor + size
+    });
+    start
 }
 
 /// MMTk puts objects of up to a line in the holes of the blocks in use, but larger ones only in empty blocks. As

@@ -23,9 +23,8 @@ use crate::{heap, mark, world};
 /// 1 TB. MMTk reserves for each space twice the largest heap, when it starts, and has room for 2 TB.
 const LARGEST_HEAP_PAGES: usize = (1 << 40) / BYTES_IN_PAGE;
 
-/// The least that the heap grows between two collections: 4 MB.
-const MIN_GROWTH_PAGES: usize = (4 << 20) / BYTES_IN_PAGE;
-/// The most, with LIVE_GROWTH.
+/// The least that a program allocates between two collections, and the most with LIVE_GROWTH.
+const MIN_BETWEEN: usize = 4 << 20;
 const MAX_BETWEEN: usize = 256 << 20;
 
 /// See `GC_set_live_growth`.
@@ -34,12 +33,9 @@ static LIVE_GROWTH: AtomicUsize = AtomicUsize::new(0);
 static MAX_PAGES: AtomicUsize = AtomicUsize::new(0);
 static FULL: AtomicBool = AtomicBool::new(false);
 
-/// The size of the heap that starts the next collection.
-static COLLECT_AT: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
-/// In COLLECT_AT, after a collection: the first allocation that takes pages, of any size, passes and sets it.
-const NOT_YET: usize = usize::MAX;
-/// How much the heap grows from there.
-static GROWTH: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
+/// Bytes given to the program since the last collection, also in the holes of blocks in use, and how many start the next.
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static COLLECT_AFTER: AtomicUsize = AtomicUsize::new(MIN_BETWEEN);
 /// The most pages that were in use at once for small objects, and for large ones.
 static MOST_SMALL: AtomicUsize = AtomicUsize::new(0);
 static MOST_LARGE: AtomicUsize = AtomicUsize::new(0);
@@ -89,6 +85,15 @@ fn max_pages() -> usize {
 /// large ones, nor the other way round: so it can be up to twice the limit.
 pub fn heap_size() -> usize {
     (MOST_SMALL.load(Ordering::Relaxed) + MOST_LARGE.load(Ordering::Relaxed)) * BYTES_IN_PAGE
+}
+
+pub fn allocated(bytes: usize) {
+    ALLOCATED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// It is time to collect.
+pub fn is_due() -> bool {
+    ALLOCATED.load(Ordering::Relaxed) >= COLLECT_AFTER.load(Ordering::Relaxed)
 }
 
 /// For small objects it is enough to know that the last block went over the limit.
@@ -145,7 +150,8 @@ impl Large {
     }
 }
 
-/// MMTk asks it each time that a thread takes a block or a large object, when it has just counted its pages.
+/// MMTk asks it each time that a thread takes a block or a large object, when it has just counted its pages, and
+/// mutator.rs without a space.
 pub struct Trigger;
 
 impl GCTriggerPolicy<Gc> for Trigger {
@@ -157,16 +163,12 @@ impl GCTriggerPolicy<Gc> for Trigger {
     ) -> bool {
         let reserved = plan.get_reserved_pages();
         let full = reserved > max_pages();
-        let collect_at = COLLECT_AT.load(Ordering::Relaxed);
-        let wanted = space_full || full || reserved > collect_at;
+        let wanted = space_full || full || (space.is_none() && is_due());
         if wanted && world::request(heap::get()) {
             return true;
         }
         if full {
             FULL.store(true, Ordering::Relaxed);
-        }
-        if collect_at == NOT_YET {
-            COLLECT_AT.store(reserved + GROWTH.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         if let Some(space) = space {
             let most = if LARGE_HERE.get() {
@@ -180,9 +182,9 @@ impl GCTriggerPolicy<Gc> for Trigger {
     }
 
     fn on_gc_end(&self, _mmtk: &'static MMTK<Gc>) {
-        let growth = growth(&mark::take_live()) / BYTES_IN_PAGE;
-        GROWTH.store(growth.max(MIN_GROWTH_PAGES), Ordering::Relaxed);
-        COLLECT_AT.store(NOT_YET, Ordering::Relaxed);
+        let after = growth(&mark::take_live()).max(MIN_BETWEEN);
+        COLLECT_AFTER.store(after, Ordering::Relaxed);
+        ALLOCATED.store(0, Ordering::Relaxed);
     }
 
     fn is_heap_full(&self, plan: &dyn Plan<VM = Gc>) -> bool {
