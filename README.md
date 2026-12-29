@@ -3,7 +3,8 @@
 An experiment: the API of the [Boehm collector](https://github.com/bdwgc/bdwgc)
 (libgc) for C programs, on top of [MMTk](https://github.com/mmtk/mmtk-core).
 
-**It allocates and never collects yet.** This repository starts with a small
+**It collects only while one thread uses it**: with a second one the heap only
+grows. [gc.h](include/gc.h) says what a program must respect. This repository starts with a small
 spike, to learn whether it is worth building. [PLAN.md](PLAN.md) has the phases.
 
 ## Build

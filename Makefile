@@ -9,24 +9,25 @@ CARGO := CARGO_TARGET_DIR=$(CURDIR)/build/cargo cargo
 MANIFEST := --locked --manifest-path binding/Cargo.toml
 
 LIB := build/libgc-mmtk.a
+OBJECTS := $(patsubst src/%.c,build/%.o,$(wildcard src/*.c))
 LIBS := -lpthread -ldl -lm
 # The tests in tests/own/ are of what libgc does not promise: they run with this library alone.
 TESTS := $(patsubst tests/%.c,%,$(wildcard tests/*.c))
 OWN_TESTS := $(patsubst tests/%.c,%,$(wildcard tests/own/*.c))
-C_SOURCES := src/gc.c $(wildcard tests/*.c tests/own/*.c)
+C_SOURCES := $(wildcard src/*.c tests/*.c tests/own/*.c)
 HEADERS := $(wildcard include/*.h src/*.h tests/*.h)
 
 .PHONY: all test lint cchecker cchecker-clone
 all: $(LIB)
 
-build/gc.o: src/gc.c $(HEADERS)
-	@mkdir -p build
+build/%.o: src/%.c $(HEADERS)
+	@mkdir -p $(@D)
 	$(CC) $(C_FLAGS) -Iinclude -c $< -o $@
 
-$(LIB): build/gc.o $(wildcard binding/src/*.rs) binding/Cargo.toml binding/Cargo.lock
+$(LIB): $(OBJECTS) $(wildcard binding/src/*.rs) binding/Cargo.toml binding/Cargo.lock
 	$(CARGO) build $(MANIFEST) --release
 	cp build/cargo/release/libgcmmtk.a $@.tmp
-	$(AR) rs $@.tmp build/gc.o
+	$(AR) rs $@.tmp $(OBJECTS)
 	mv $@.tmp $@
 
 build/test/%: tests/%.c $(HEADERS) $(LIB)

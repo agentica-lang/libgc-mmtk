@@ -42,3 +42,15 @@ void GC_set_oom_fn(GC_oom_func fn) {
 GC_oom_func GC_get_oom_fn(void) {
   return atomic_load(&oom_fn);
 }
+
+void GC_gcollect(void) {
+  gcm_collect();
+}
+
+size_t GC_get_heap_size(void) {
+  return gcm_heap_size();
+}
+
+size_t GC_size(const void *obj_addr) {
+  return obj_addr == NULL ? 0 : gcm_size(obj_addr);
+}

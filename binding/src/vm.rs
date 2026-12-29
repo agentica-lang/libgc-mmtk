@@ -1,19 +1,23 @@
-//! What MMTk asks of a virtual machine. The functions of a collection are never called: no collection starts
-//! (limit.rs), and MMTk has no worker threads.
+//! What MMTk asks of a virtual machine.
 
 use mmtk::Mutator;
+use mmtk::memory_manager;
 use mmtk::util::alloc::AllocationError;
 use mmtk::util::heap::GCTriggerPolicy;
 use mmtk::util::{ObjectReference, VMMutatorThread, VMThread, VMWorkerThread};
 use mmtk::vm::slot::{SimpleSlot, UnimplementedMemorySlice};
 use mmtk::vm::{
-    ActivePlan, Collection, GCThreadContext, ReferenceGlue, RootsWorkFactory, Scanning,
-    SlotVisitor, VMBinding,
+    ActivePlan, Collection, GCThreadContext, ObjectTracer, ReferenceGlue, RootsWorkFactory,
+    Scanning, SlotVisitor, VMBinding,
 };
 
-use crate::{limit, object};
+use crate::{heap, limit, mark, object, world};
 
-const NO_COLLECTION: &str = "this version never collects";
+const NEVER_MOVES: &str = "objects do not move";
+const NO_REFERENCES: &str = "MMTk knows of no weak reference or finalizer";
+
+/// How many objects one of MMTk's threads takes at a time.
+const ROOTS_IN_PACKET: usize = 4096;
 
 #[derive(Default)]
 pub struct Gc;
@@ -45,23 +49,27 @@ impl Collection<Gc> for Gc {
         }
     }
 
-    fn stop_all_mutators<F>(_worker: VMWorkerThread, _visit: F)
+    fn stop_all_mutators<F>(_worker: VMWorkerThread, mut visit: F)
     where
         F: FnMut(&'static mut Mutator<Gc>),
     {
-        unreachable!("{NO_COLLECTION}")
+        // SAFETY: its thread is stopped until `resume_mutators`, and MMTk uses it only until then.
+        visit(unsafe { &mut *world::wait_until_stopped() });
     }
 
     fn resume_mutators(_worker: VMWorkerThread) {
-        unreachable!("{NO_COLLECTION}")
+        world::resume();
     }
 
     fn block_for_gc(_thread: VMMutatorThread) {
-        unreachable!("{NO_COLLECTION}")
+        world::stop();
     }
 
-    fn spawn_gc_thread(_thread: VMThread, _context: GCThreadContext<Gc>) {
-        unreachable!("{NO_COLLECTION}")
+    fn spawn_gc_thread(_thread: VMThread, context: GCThreadContext<Gc>) {
+        let GCThreadContext::Worker(worker) = context;
+        world::start_thread(move || {
+            memory_manager::start_worker(heap::get(), mark::new_worker(), worker);
+        });
     }
 }
 
@@ -71,44 +79,69 @@ impl ActivePlan<Gc> for Gc {
     }
 
     fn mutator(_thread: VMMutatorThread) -> &'static mut Mutator<Gc> {
-        unreachable!("{NO_COLLECTION}")
+        // SAFETY: MMTk asks for it during a collection, with the thread stopped.
+        unsafe { &mut *world::mutator() }
     }
 
     fn mutators<'a>() -> Box<dyn Iterator<Item = &'a mut Mutator<Gc>> + 'a> {
-        unreachable!("{NO_COLLECTION}")
+        Box::new(std::iter::once(Self::mutator(VMMutatorThread(
+            VMThread::UNINITIALIZED,
+        ))))
     }
 
     fn number_of_mutators() -> usize {
-        unreachable!("{NO_COLLECTION}")
+        1
     }
 }
 
 impl Scanning<Gc> for Gc {
+    /// A slot would have to hold an object, and here it holds any address inside one.
+    fn support_slot_enqueuing(_worker: VMWorkerThread, _object: ObjectReference) -> bool {
+        false
+    }
+
     fn scan_object<V: SlotVisitor<SimpleSlot>>(
         _worker: VMWorkerThread,
         _object: ObjectReference,
         _visitor: &mut V,
     ) {
-        unreachable!("{NO_COLLECTION}")
+        unreachable!("support_slot_enqueuing says no")
     }
 
-    fn notify_initial_thread_scan_complete(_partial: bool, _worker: VMWorkerThread) {
-        unreachable!("{NO_COLLECTION}")
+    fn scan_object_and_trace_edges<T: ObjectTracer>(
+        worker: VMWorkerThread,
+        object: ObjectReference,
+        tracer: &mut T,
+    ) {
+        mark::scan(worker, object, |found| {
+            tracer.trace_object(found);
+        });
     }
 
+    fn notify_initial_thread_scan_complete(_partial: bool, _worker: VMWorkerThread) {}
+
+    /// The stack is one more of the roots below.
     fn scan_roots_in_mutator_thread(
         _worker: VMWorkerThread,
         _mutator: &'static mut Mutator<Gc>,
         _factory: impl RootsWorkFactory<SimpleSlot>,
     ) {
-        unreachable!("{NO_COLLECTION}")
     }
 
     fn scan_vm_specific_roots(
         _worker: VMWorkerThread,
-        _factory: impl RootsWorkFactory<SimpleSlot>,
+        mut factory: impl RootsWorkFactory<SimpleSlot>,
     ) {
-        unreachable!("{NO_COLLECTION}")
+        let mut objects = Vec::new();
+        for root in world::take_roots() {
+            mark::scan_root(root, |object| {
+                objects.push(object);
+                if objects.len() == ROOTS_IN_PACKET {
+                    factory.create_process_pinning_roots_work(std::mem::take(&mut objects));
+                }
+            });
+        }
+        factory.create_process_pinning_roots_work(objects);
     }
 
     fn supports_return_barrier() -> bool {
@@ -116,7 +149,7 @@ impl Scanning<Gc> for Gc {
     }
 
     fn prepare_for_roots_re_scanning() {
-        unreachable!("{NO_COLLECTION}")
+        unreachable!("{NEVER_MOVES}")
     }
 }
 
@@ -124,18 +157,18 @@ impl ReferenceGlue<Gc> for Gc {
     type FinalizableType = ObjectReference;
 
     fn clear_referent(_reference: ObjectReference) {
-        unreachable!("{NO_COLLECTION}")
+        unreachable!("{NO_REFERENCES}")
     }
 
     fn get_referent(_reference: ObjectReference) -> Option<ObjectReference> {
-        unreachable!("{NO_COLLECTION}")
+        unreachable!("{NO_REFERENCES}")
     }
 
     fn set_referent(_reference: ObjectReference, _referent: ObjectReference) {
-        unreachable!("{NO_COLLECTION}")
+        unreachable!("{NO_REFERENCES}")
     }
 
     fn enqueue_references(_references: &[ObjectReference], _worker: VMWorkerThread) {
-        unreachable!("{NO_COLLECTION}")
+        unreachable!("{NO_REFERENCES}")
     }
 }
