@@ -1,13 +1,50 @@
 # Results
 
-`make bench` on a shared 4-core x86 laptop-class CPU (8 threads), 12 GB RAM, Linux 6.12, gcc 14, `-O2`, against libgc
-8.2.8 of Debian. Median and range of 5 runs. A pause is an allocation that takes 20 µs or more, with the writes of new
-memory that it does. "End" is the resident size after the program let all go and collected ten times.
+`make bench` on a shared 4-core x86 laptop-class CPU (8 threads), 12 GB RAM, Linux 6.12, gcc 14, `-O2`. Median and
+range of 5 runs, the libraries in turns.
 
-libgc marks with one thread here, because each program has one: `GC_MARKERS=1` changes nothing. `libgc-threads` is the
-same library after `GC_start_mark_threads`, which a program with threads gets by itself.
+- libgc is bdwgc 8.2.12, commit 9656201303c4b38f8991b21eba694f76e99122cf, as the virtual machine of Agentica has it: one
+  object with a `pause` in the spin of its locks, `-O2 -DALL_INTERIOR_POINTERS -DNO_EXECUTE_PERMISSION -DGC_THREADS
+  -DGC_BUILTIN_ATOMIC -DPARALLEL_MARK -DUSE_MMAP -DUSE_MUNMAP -DMUNMAP_THRESHOLD=0 -DTHREAD_LOCAL_ALLOC`. With that
+  threshold it gives no memory back, unless `GC_UNMAP_THRESHOLD` says so.
+- It marks with one thread, because each program has one: `GC_MARKERS=1` (`libgc-1`) changes nothing. `libgc-threads` is
+  the same after `GC_start_mark_threads`, which a program with threads gets by itself.
+- The two `-grown` have the rule of Agentica: the next collection comes after the program allocated twice its live data.
+  `libgc-grown` also has its other settings, `GC_set_free_space_divisor(2)` and `GC_UNMAP_THRESHOLD=6`.
+- A pause is an allocation that takes 20 µs or more, with the writing of new memory that it does. "End" is the resident
+  size after the program let all go and collected ten times.
 
 ## The start of phase 3
+
+| program | library | ms | processor ms | longest pause ms | pauses ms | peak MB | end MB | switches | involuntary |
+|---|---|---|---|---|---|---|---|---|---|
+| buffers | libgc-mmtk | 490 (473-560) | 816 (744-885) | 4.50 (1.93-5.49) | 360 (355-400) | 46 (42-46) | 46 (42-46) | 47380 (47041-53902) | 1520 (1367-1813) |
+| buffers | libgc | 287 (277-297) | 287 (277-297) | 0.21 (0.14-0.35) | 76 (71-80) | 29 (29-30) | 29 (29-30) | 0 (0-0) | 2 (1-15) |
+| buffers | libgc-1 | 292 (284-296) | 292 (286-297) | 0.15 (0.11-0.27) | 73 (69-80) | 29 (29-30) | 29 (29-30) | 0 (0-0) | 2 (0-50) |
+| buffers | libgc-threads | 431 (427-433) | 698 (682-719) | 2.10 (0.76-6.71) | 213 (192-224) | 30 (30-30) | 30 (30-30) | 43986 (43474-45399) | 1975 (1904-2117) |
+| buffers | libgc-mmtk-grown | 365 (351-379) | 426 (412-452) | 4.56 (2.98-6.66) | 250 (240-264) | 66 (66-70) | 66 (66-70) | 8799 (8509-10041) | 260 (214-324) |
+| buffers | libgc-grown | 274 (248-287) | 274 (248-286) | 0.20 (0.18-0.28) | 10 (9.90-12) | 56 (49-57) | 2.41 (2.16-2.54) | 0 (0-0) | 4 (1-8) |
+| live_heap | libgc-mmtk | 736 (713-862) | 2003 (1962-2030) | 43 (37-53) | 363 (352-393) | 158 (158-158) | 156 (156-156) | 1781 (1731-2695) | 659 (535-778) |
+| live_heap | libgc | 547 (495-550) | 548 (496-551) | 31 (26-52) | 256 (239-292) | 83 (83-83) | 83 (83-83) | 0 (0-0) | 2 (0-5) |
+| live_heap | libgc-1 | 538 (525-556) | 539 (520-552) | 27 (26-34) | 262 (237-267) | 83 (83-83) | 83 (83-83) | 0 (0-0) | 3 (0-77) |
+| live_heap | libgc-threads | 402 (390-429) | 748 (743-776) | 9.19 (8.92-11) | 100 (94-108) | 83 (83-83) | 83 (83-83) | 1939 (1856-1974) | 183 (156-224) |
+| live_heap | libgc-mmtk-grown | 529 (498-590) | 889 (864-924) | 40 (36-45) | 186 (152-222) | 218 (217-219) | 216 (216-216) | 562 (520-969) | 153 (116-198) |
+| live_heap | libgc-grown | 350 (346-374) | 351 (346-375) | 23 (21-30) | 52 (45-57) | 165 (165-165) | 15 (15-15) | 0 (0-0) | 2 (0-22) |
+| short_lived | libgc-mmtk | 455 (440-459) | 530 (521-533) | 2.42 (1.63-5.21) | 55 (51-81) | 13 (13-13) | 13 (13-13) | 10007 (9794-10777) | 196 (75-215) |
+| short_lived | libgc | 174 (159-184) | 175 (160-186) | 0.14 (0.09-0.17) | 77 (75-96) | 2.26 (2.07-2.27) | 2.26 (2.07-2.27) | 0 (0-0) | 2 (1-2) |
+| short_lived | libgc-1 | 172 (171-209) | 173 (173-210) | 0.15 (0.12-3.88) | 78 (74-90) | 2.21 (2.08-2.27) | 2.21 (2.08-2.27) | 0 (0-0) | 2 (0-29) |
+| short_lived | libgc-threads | 292 (278-368) | 688 (661-808) | 1.53 (0.57-3.86) | 154 (134-233) | 2.30 (2.27-2.39) | 2.30 (2.27-2.39) | 60181 (58569-65233) | 528 (203-1750) |
+| short_lived | libgc-mmtk-grown | 434 (431-509) | 517 (504-593) | 2.22 (0.98-10) | 53 (47-87) | 13 (13-13) | 13 (13-13) | 10468 (9617-12780) | 107 (34-435) |
+| short_lived | libgc-grown | 174 (153-186) | 175 (155-187) | 0.12 (0.11-0.21) | 67 (65-73) | 2.18 (2.16-2.29) | 1.91 (1.89-2.02) | 0 (0-0) | 2 (0-6) |
+| sparse | libgc-mmtk | 544 (527-566) | 809 (781-822) | 17 (16-21) | 199 (193-223) | 83 (83-84) | 83 (83-84) | 1558 (1521-1581) | 25 (16-49) |
+| sparse | libgc | 394 (359-452) | 395 (360-453) | 5.44 (5.23-5.89) | 252 (245-277) | 12 (12-12) | 12 (12-12) | 0 (0-0) | 3 (2-22) |
+| sparse | libgc-1 | 393 (388-427) | 394 (388-428) | 5.32 (4.12-5.84) | 256 (231-260) | 12 (12-12) | 12 (12-12) | 0 (0-0) | 4 (1-17) |
+| sparse | libgc-threads | 236 (228-256) | 711 (689-758) | 2.22 (1.92-2.40) | 98 (95-102) | 12 (12-12) | 12 (12-12) | 6485 (6415-6603) | 42 (35-134) |
+| sparse | libgc-mmtk-grown | 491 (487-508) | 707 (701-720) | 18 (17-19) | 163 (159-174) | 103 (102-104) | 103 (102-104) | 1277 (1224-1441) | 25 (13-30) |
+| sparse | libgc-grown | 208 (201-250) | 209 (202-249) | 6.03 (4.34-6.23) | 101 (96-108) | 21 (21-21) | 4.16 (4.07-4.18) | 0 (0-0) | 1 (0-33) |
+
+The same with libgc 8.2.8 of Debian 13. 8.2.12 is faster with the buffers (some 40 % less time) and by up to 10 % in the
+rest, with the same memory in use.
 
 | program | library | ms | processor ms | longest pause ms | pauses ms | peak MB | end MB | switches | involuntary |
 |---|---|---|---|---|---|---|---|---|---|

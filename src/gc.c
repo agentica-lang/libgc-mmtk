@@ -1,4 +1,5 @@
 #include "gc.h"
+#include "gc_mmtk.h"
 
 #include "heap.h"
 
@@ -36,6 +37,10 @@ void *GC_malloc_atomic(size_t bytes) {
 
 void GC_set_max_heap_size(GC_word bytes) {
   gcm_set_max_heap(bytes);
+}
+
+void GC_set_live_growth(unsigned times) {
+  gcm_set_live_growth(times);
 }
 
 void GC_set_oom_fn(GC_oom_func fn) {

@@ -25,6 +25,11 @@ const LARGEST_HEAP_PAGES: usize = (1 << 40) / BYTES_IN_PAGE;
 
 /// The least that the heap grows between two collections: 4 MB.
 const MIN_GROWTH_PAGES: usize = (4 << 20) / BYTES_IN_PAGE;
+/// The most, with LIVE_GROWTH.
+const MAX_BETWEEN: usize = 256 << 20;
+
+/// See `GC_set_live_growth`.
+static LIVE_GROWTH: AtomicUsize = AtomicUsize::new(0);
 
 static MAX_PAGES: AtomicUsize = AtomicUsize::new(0);
 static FULL: AtomicBool = AtomicBool::new(false);
@@ -47,6 +52,21 @@ thread_local! {
 pub fn set(bytes: usize) {
     let pages = bytes.div_ceil(BYTES_IN_PAGE).min(LARGEST_HEAP_PAGES);
     MAX_PAGES.store(pages, Ordering::Relaxed);
+}
+
+pub fn set_live_growth(times: usize) {
+    LIVE_GROWTH.store(times, Ordering::Relaxed);
+}
+
+/// How much the program allocates until the next collection. The rule of libgc is a third of what a collection has to
+/// look at, where memory without pointers counts for little.
+fn growth(live: &mark::Live) -> usize {
+    match LIVE_GROWTH.load(Ordering::Relaxed) {
+        0 => (2 * live.with_pointers + live.pointer_free / 4) / 3,
+        times => (live.with_pointers + live.pointer_free)
+            .saturating_mul(times)
+            .min(MAX_BETWEEN),
+    }
 }
 
 /// Without a limit it is the memory of the machine: MMTk ends the process when the system refuses it memory.
@@ -159,10 +179,8 @@ impl GCTriggerPolicy<Gc> for Trigger {
         false
     }
 
-    /// As libgc: a third of what a collection has to look at, where memory without pointers counts for little.
     fn on_gc_end(&self, _mmtk: &'static MMTK<Gc>) {
-        let live = mark::take_live();
-        let growth = (2 * live.with_pointers + live.pointer_free / 4) / 3 / BYTES_IN_PAGE;
+        let growth = growth(&mark::take_live()) / BYTES_IN_PAGE;
         GROWTH.store(growth.max(MIN_GROWTH_PAGES), Ordering::Relaxed);
         COLLECT_AT.store(NOT_YET, Ordering::Relaxed);
     }

@@ -8,7 +8,7 @@ mod object;
 mod vm;
 mod world;
 
-use std::ffi::c_void;
+use std::ffi::{c_uint, c_void};
 use std::ptr::null_mut;
 
 use mmtk::util::{Address, ObjectReference};
@@ -28,6 +28,11 @@ pub extern "C" fn gcm_alloc(bytes: usize, pointer_free: bool) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn gcm_set_max_heap(bytes: usize) {
     limit::set(bytes);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcm_set_live_growth(times: c_uint) {
+    limit::set_live_growth(times as usize);
 }
 
 #[unsafe(no_mangle)]

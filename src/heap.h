@@ -15,6 +15,9 @@ void *gcm_alloc(size_t bytes, bool pointer_free);
 /* 0: the memory of the machine. */
 void gcm_set_max_heap(size_t bytes);
 
+/* 0: the rule of libgc. */
+void gcm_set_live_growth(unsigned times);
+
 void gcm_collect(void);
 size_t gcm_heap_size(void);
 
