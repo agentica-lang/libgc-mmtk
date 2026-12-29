@@ -1,5 +1,8 @@
 //! An object: one header word, then the bytes of the program. The program's pointer is MMTk's object reference.
 
+use std::ops::Range;
+
+use mmtk::plan::IMMIX_CONSTRAINTS;
 use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
 use mmtk::util::{Address, ObjectReference};
 use mmtk::vm::{
@@ -11,6 +14,9 @@ use crate::vm::Gc;
 
 pub const ALIGNMENT: usize = 16;
 pub const HEADER_BYTES: usize = size_of::<usize>();
+
+/// A larger object goes to MMTk's space of large objects.
+pub const MAX_SMALL: usize = IMMIX_CONSTRAINTS.max_non_los_default_alloc_bytes;
 
 /// The header is the size of the whole object, a multiple of `ALIGNMENT`, with this in its low bits.
 const POINTER_FREE: usize = 1;
@@ -33,6 +39,22 @@ pub unsafe fn init(start: Address, size: usize, pointer_free: bool) -> ObjectRef
     unsafe { ObjectReference::from_raw_address_unchecked(start + HEADER_BYTES) }
 }
 
+pub struct Layout {
+    /// What the program can use, all of it.
+    pub bytes: Range<Address>,
+    pub pointer_free: bool,
+}
+
+pub fn layout(object: ObjectReference) -> Layout {
+    // SAFETY: `init` wrote the header of every object, and nothing changes it.
+    let header = unsafe { Model::ref_to_header(object).load::<usize>() };
+    let start = object.to_raw_address();
+    Layout {
+        bytes: start..Model::ref_to_object_start(object) + (header & SIZE_MASK),
+        pointer_free: header & POINTER_FREE != 0,
+    }
+}
+
 pub struct Model;
 
 impl ObjectModel<Gc> for Model {
@@ -50,9 +72,7 @@ impl ObjectModel<Gc> for Model {
     const OBJECT_REF_OFFSET_LOWER_BOUND: isize = HEADER_BYTES as isize;
 
     fn get_current_size(object: ObjectReference) -> usize {
-        // SAFETY: `init` wrote the header of every object, and nothing changes it.
-        let header = unsafe { Self::ref_to_header(object).load::<usize>() };
-        header & SIZE_MASK
+        layout(object).bytes.end - Self::ref_to_object_start(object)
     }
 
     fn ref_to_object_start(object: ObjectReference) -> Address {

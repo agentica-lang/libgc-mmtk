@@ -8,37 +8,44 @@ C_FLAGS := -std=gnu11 -Wall -Wextra -Werror $(CFLAGS)
 CARGO := CARGO_TARGET_DIR=$(CURDIR)/build/cargo cargo
 MANIFEST := --locked --manifest-path binding/Cargo.toml
 
+# Some distributions turn this on in their gcc: here it is the same everywhere.
+TEST_FLAGS := $(C_FLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
+
 LIB := build/libgc-mmtk.a
+OBJECTS := $(patsubst src/%.c,build/%.o,$(wildcard src/*.c))
 LIBS := -lpthread -ldl -lm
 # The tests in tests/own/ are of what libgc does not promise: they run with this library alone.
 TESTS := $(patsubst tests/%.c,%,$(wildcard tests/*.c))
 OWN_TESTS := $(patsubst tests/%.c,%,$(wildcard tests/own/*.c))
-C_SOURCES := src/gc.c $(wildcard tests/*.c tests/own/*.c)
+C_SOURCES := $(wildcard src/*.c tests/*.c tests/own/*.c)
 HEADERS := $(wildcard include/*.h src/*.h tests/*.h)
 
 .PHONY: all test lint cchecker cchecker-clone
 all: $(LIB)
 
-build/gc.o: src/gc.c $(HEADERS)
-	@mkdir -p build
+build/%.o: src/%.c $(HEADERS)
+	@mkdir -p $(@D)
 	$(CC) $(C_FLAGS) -Iinclude -c $< -o $@
 
-$(LIB): build/gc.o $(wildcard binding/src/*.rs) binding/Cargo.toml binding/Cargo.lock
+$(LIB): $(OBJECTS) $(wildcard binding/src/*.rs) binding/Cargo.toml binding/Cargo.lock
 	$(CARGO) build $(MANIFEST) --release
 	cp build/cargo/release/libgcmmtk.a $@.tmp
-	$(AR) rs $@.tmp build/gc.o
+	$(AR) rs $@.tmp $(OBJECTS)
 	mv $@.tmp $@
 
 build/test/%: tests/%.c $(HEADERS) $(LIB)
 	@mkdir -p $(@D)
-	$(CC) $(C_FLAGS) -Iinclude -Itests $< $(LIB) $(LIBS) -o $@
+	$(CC) $(TEST_FLAGS) -Iinclude -Itests $< $(LIB) $(LIBS) -o $@
 
 build/libgc-test/%: tests/%.c $(HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(C_FLAGS) $< $$(pkg-config --cflags --libs bdw-gc) -lpthread -o $@
+	$(CC) $(TEST_FLAGS) $< $$(pkg-config --cflags --libs bdw-gc) -lpthread -o $@
 
 test: $(TESTS:%=build/test/%) $(OWN_TESTS:%=build/test/%) $(TESTS:%=build/libgc-test/%)
-	@for t in $^; do timeout 120 $$t 2> $$t.err && echo "ok $$t" || { tail -20 $$t.err; echo "FAILED $$t"; exit 1; }; done
+	@failed=; for t in $^; do \
+		if timeout 120 $$t 2> $$t.err; then echo "ok $$t"; \
+		else tail -20 $$t.err; echo "FAILED $$t"; failed="$$failed $$t"; fi; \
+	done; if [ -n "$$failed" ]; then echo "failed tests:$$failed"; exit 1; fi
 
 lint:
 	$(CARGO) fmt --manifest-path binding/Cargo.toml --check

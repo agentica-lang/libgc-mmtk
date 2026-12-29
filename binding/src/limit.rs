@@ -1,12 +1,14 @@
-//! The limit of the heap. MMTk can only answer a full heap with a collection, so while there is none the binding
-//! refuses the allocation itself.
+//! The limit of the heap, and when to collect.
 //!
-//! The heap can pass the limit by the last blocks of 32 KB that the threads took for small objects, and by the
-//! metadata of the last large objects, about 1/64 of their size.
+//! While the program can be stopped (world.rs) MMTk asks for a collection instead of passing the limit, and
+//! mutator.rs tries again after it. When it cannot be stopped MMTk always gives the memory, so the binding refuses it: then the heap
+//! can pass the limit by the last blocks of 32 KB that the threads took for small objects.
+//!
+//! The limit counts what is in use, and the process can have more: see `heap_size`.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mmtk::MMTK;
 use mmtk::plan::Plan;
@@ -16,18 +18,30 @@ use mmtk::util::os::{OS, OSMemory};
 use mmtk::vm::VMBinding;
 
 use crate::vm::Gc;
+use crate::{heap, mark, world};
 
 /// 1 TB. MMTk reserves for each space twice the largest heap, when it starts, and has room for 2 TB.
 const LARGEST_HEAP_PAGES: usize = (1 << 40) / BYTES_IN_PAGE;
 
+/// The least that the heap grows between two collections: 4 MB.
+const MIN_GROWTH_PAGES: usize = (4 << 20) / BYTES_IN_PAGE;
+
 static MAX_PAGES: AtomicUsize = AtomicUsize::new(0);
 static FULL: AtomicBool = AtomicBool::new(false);
 
-/// Pages of large objects that passed the check and that MMTk does not count yet.
-static PENDING: AtomicUsize = AtomicUsize::new(0);
+/// The size of the heap that starts the next collection.
+static COLLECT_AT: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
+/// In COLLECT_AT, after a collection: the first allocation that takes pages, of any size, passes and sets it.
+const NOT_YET: usize = usize::MAX;
+/// How much the heap grows from there.
+static GROWTH: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
+/// The most pages that were in use at once for small objects, and for large ones.
+static MOST_SMALL: AtomicUsize = AtomicUsize::new(0);
+static MOST_LARGE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static PENDING_HERE: Cell<usize> = const { Cell::new(0) };
+    /// This thread has a `Large`.
+    static LARGE_HERE: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn set(bytes: usize) {
@@ -51,54 +65,64 @@ fn max_pages() -> usize {
     }
 }
 
+/// What the process has. MMTk keeps the memory that a collection frees, and what small objects free does not serve
+/// large ones, nor the other way round: so it can be up to twice the limit.
+pub fn heap_size() -> usize {
+    (MOST_SMALL.load(Ordering::Relaxed) + MOST_LARGE.load(Ordering::Relaxed)) * BYTES_IN_PAGE
+}
+
 /// For small objects it is enough to know that the last block went over the limit.
-pub fn has_room_for_small(mmtk: &MMTK<Gc>) -> bool {
+pub fn has_room_for_small() -> bool {
     if !FULL.load(Ordering::Relaxed) {
         return true;
     }
-    let full = mmtk.get_plan().get_reserved_pages() > max_pages();
+    let full = !world::can_collect() && heap::get().get_plan().get_reserved_pages() > max_pages();
     FULL.store(full, Ordering::Relaxed);
     !full
 }
 
-/// Runs `alloc` if the object fits. Its pages are pending from the check until MMTk counts them (`Trigger`), so two
-/// threads cannot take the same room.
-pub fn with_room_for_large<T>(
-    mmtk: &MMTK<Gc>,
-    bytes: usize,
-    alloc: impl FnOnce() -> T,
-) -> Option<T> {
-    // What MMTk asks for: it may have to move the start to align it.
-    let pages = (bytes + Gc::MAX_ALIGNMENT - Gc::MIN_ALIGNMENT).div_ceil(BYTES_IN_PAGE);
-    while !try_reserve(mmtk, pages)? {
-        std::thread::yield_now();
-    }
-    let result = alloc();
-    settle_pending();
-    Some(result)
+/// Of 32 KB, where MMTk puts small objects.
+pub fn has_room_for_block() -> bool {
+    // 8, and each of its metadata tables can take one more. More than enough: then it looks in all the holes a little
+    // early. With less, MMTk could refuse the block before all the holes were seen.
+    const PAGES: usize = 16;
+    heap::get().get_plan().get_reserved_pages() + PAGES <= max_pages()
 }
 
-/// None: there is no room. False: there may be, when MMTk has counted the pending pages of other threads.
-fn try_reserve(mmtk: &MMTK<Gc>, pages: usize) -> Option<bool> {
-    static CHECK: Mutex<()> = Mutex::new(());
-    let _guard = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
-    let max = max_pages();
-    // Pending before reserved: pages that move from one to the other meanwhile count twice, never zero times.
-    let pending = PENDING.load(Ordering::SeqCst);
-    let wanted = mmtk.get_plan().get_reserved_pages() + pages;
-    if wanted > max {
-        return None;
-    }
-    let fits = wanted + pending <= max;
-    if fits {
-        PENDING_HERE.set(pages);
-        PENDING.fetch_add(pages, Ordering::SeqCst);
-    }
-    Some(fits)
+/// One thread at a time looks for room and takes it. Also held when a thread joins, so that whether the program can be
+/// stopped does not change in between.
+pub struct Large(#[expect(dead_code)] MutexGuard<'static, ()>);
+
+pub fn lock_large() -> Large {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    LARGE_HERE.set(true);
+    Large(guard)
 }
 
-fn settle_pending() {
-    PENDING.fetch_sub(PENDING_HERE.take(), Ordering::SeqCst);
+impl Drop for Large {
+    fn drop(&mut self) {
+        LARGE_HERE.set(false);
+    }
+}
+
+impl Large {
+    /// False: MMTk would refuse it for sure, with what is in use now.
+    pub fn has_room(&self, bytes: usize) -> bool {
+        heap::get().get_plan().get_reserved_pages() + Self::pages(bytes) <= max_pages()
+    }
+
+    /// False: no collection can make room for it.
+    pub fn can_have_room(&self, bytes: usize) -> bool {
+        Self::pages(bytes) <= max_pages() && (world::can_collect() || self.has_room(bytes))
+    }
+
+    /// What MMTk counts, or up to two pages less: it may have to move the start to align it, and there are 3 bits of
+    /// metadata for each 8 bytes.
+    fn pages(bytes: usize) -> usize {
+        let pages = (bytes + Gc::MAX_ALIGNMENT - Gc::MIN_ALIGNMENT).div_ceil(BYTES_IN_PAGE);
+        pages + pages / 64 + pages / 32
+    }
 }
 
 /// MMTk asks it each time that a thread takes a block or a large object, when it has just counted its pages.
@@ -107,15 +131,40 @@ pub struct Trigger;
 impl GCTriggerPolicy<Gc> for Trigger {
     fn is_gc_required(
         &self,
-        _space_full: bool,
-        _space: Option<SpaceStats<Gc>>,
+        space_full: bool,
+        space: Option<SpaceStats<Gc>>,
         plan: &dyn Plan<VM = Gc>,
     ) -> bool {
-        settle_pending();
-        if self.is_heap_full(plan) {
+        let reserved = plan.get_reserved_pages();
+        let full = reserved > max_pages();
+        let collect_at = COLLECT_AT.load(Ordering::Relaxed);
+        let wanted = space_full || full || reserved > collect_at;
+        if wanted && world::request(heap::get()) {
+            return true;
+        }
+        if full {
             FULL.store(true, Ordering::Relaxed);
         }
+        if collect_at == NOT_YET {
+            COLLECT_AT.store(reserved + GROWTH.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        if let Some(space) = space {
+            let most = if LARGE_HERE.get() {
+                &MOST_LARGE
+            } else {
+                &MOST_SMALL
+            };
+            most.fetch_max(space.reserved_pages(), Ordering::Relaxed);
+        }
         false
+    }
+
+    /// As libgc: a third of what a collection has to look at, where memory without pointers counts for little.
+    fn on_gc_end(&self, _mmtk: &'static MMTK<Gc>) {
+        let live = mark::take_live();
+        let growth = (2 * live.with_pointers + live.pointer_free / 4) / 3 / BYTES_IN_PAGE;
+        GROWTH.store(growth.max(MIN_GROWTH_PAGES), Ordering::Relaxed);
+        COLLECT_AT.store(NOT_YET, Ordering::Relaxed);
     }
 
     fn is_heap_full(&self, plan: &dyn Plan<VM = Gc>) -> bool {
