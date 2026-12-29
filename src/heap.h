@@ -9,6 +9,9 @@
 
 void gcm_init(void);
 
+/* As gcm_alloc when the memory is at hand. NULL: ask gcm_alloc. It does not change errno. */
+void *gcm_alloc_fast(size_t bytes, bool pointer_free);
+
 /* Zeroed memory aligned to 16 bytes, or NULL when the heap has no room, also after a collection. */
 void *gcm_alloc(size_t bytes, bool pointer_free);
 
@@ -29,6 +32,9 @@ void gcm_add_root(const void *start, const void *end);
 void gcm_wait_for_collection(void);
 
 /* In the C part (src/roots.c). */
+
+/* Addresses for a table, that take memory only where they are written. NULL when there are none. */
+void *gcm_reserve(size_t bytes);
 
 bool gcm_is_main_thread(void);
 

@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -15,6 +16,16 @@ extern void *__libc_stack_end;
 static char *stack_low;
 static char *stack_high;
 static rlim_t stack_limit;
+
+void *gcm_reserve(size_t bytes) {
+  void *table = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (table == MAP_FAILED) {
+    return NULL;
+  }
+  /* A page of 2 MB would be the table of 128 MB. */
+  madvise(table, bytes, MADV_NOHUGEPAGE);
+  return table;
+}
 
 bool gcm_is_main_thread(void) {
   return getpid() == gettid();
@@ -62,14 +73,40 @@ bool gcm_on_stack(void) {
   return gcm_is_main_thread() && current_stack_limit() != stack_limit && gcm_find_stack() && is_inside(here);
 }
 
+/* The loader makes a part of the writable data read-only before the program runs: no pointer to the heap can be there. */
+static void add_without(const char *start, const char *end, const char *hidden_start, const char *hidden_end) {
+  if (hidden_end <= start || hidden_start >= end) {
+    gcm_add_root(start, end);
+    return;
+  }
+  if (hidden_start > start) {
+    gcm_add_root(start, hidden_start);
+  }
+  if (hidden_end < end) {
+    gcm_add_root(hidden_end, end);
+  }
+}
+
 static int add_data(struct dl_phdr_info *info, size_t size, void *arg) {
   (void)size;
   (void)arg;
+  const char *relro_start = NULL;
+  const char *relro_end = NULL;
+  const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *segment = &info->dlpi_phdr[i];
+    if (segment->p_type == PT_GNU_RELRO) {
+      /* The loader protects whole pages, and leaves the last one when it is not whole. */
+      uintptr_t start = info->dlpi_addr + segment->p_vaddr;
+      relro_start = (const char *)(start & ~(page - 1));
+      relro_end = (const char *)((start + segment->p_memsz) & ~(page - 1));
+    }
+  }
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr) *segment = &info->dlpi_phdr[i];
     if (segment->p_type == PT_LOAD && (segment->p_flags & PF_W) != 0) {
       const char *start = (const char *)(info->dlpi_addr + segment->p_vaddr);
-      gcm_add_root(start, start + segment->p_memsz);
+      add_without(start, start + segment->p_memsz, relro_start, relro_end);
     }
   }
   return 0;
