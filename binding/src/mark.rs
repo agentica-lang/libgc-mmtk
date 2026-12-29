@@ -62,7 +62,7 @@ pub fn take_live() -> Live {
 
 fn find(word: usize) -> Option<ObjectReference> {
     // SAFETY: only an address to compare and to look up, never read.
-    let address = unsafe { Address::from_usize(word) };
+    let address = unsafe { Address::from_usize(object::inside(word)) };
     if address < memory_manager::starting_heap_address()
         || address >= memory_manager::last_heap_address()
     {

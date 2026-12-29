@@ -22,12 +22,17 @@ pub const MAX_SMALL: usize = IMMIX_CONSTRAINTS.max_non_los_default_alloc_bytes;
 const POINTER_FREE: usize = 1;
 const SIZE_MASK: usize = !(ALIGNMENT - 1);
 
-/// One byte more than the header and the program need: a pointer to the end of an object is still inside it, as
-/// in libgc, and an object of size 0 has an address of its own.
+/// An object of size 0 also has a word, so an address of its own.
 pub fn size_for(bytes: usize) -> Option<usize> {
     bytes
-        .checked_add(HEADER_BYTES + 1)?
+        .checked_add(HEADER_BYTES)?
         .checked_next_multiple_of(ALIGNMENT)
+}
+
+/// A pointer to the end of an object keeps it alive, as in libgc. That end can be the header of the next object, where
+/// no pointer of the program goes: so an address in a header is taken as the last byte before it.
+pub fn inside(address: usize) -> usize {
+    address - (address / HEADER_BYTES) % (ALIGNMENT / HEADER_BYTES)
 }
 
 /// # Safety
