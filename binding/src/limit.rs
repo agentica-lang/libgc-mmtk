@@ -2,9 +2,11 @@
 //!
 //! While the program can be stopped (world.rs) MMTk asks for a collection instead of passing the limit, and
 //! mutator.rs tries again after it. When it cannot be stopped MMTk always gives the memory, so the binding refuses it: then the heap
-//! can pass the limit by the last blocks of 32 KB that the threads took for small objects, and by the metadata of the
-//! last large objects, about 1/64 of their size.
+//! can pass the limit by the last blocks of 32 KB that the threads took for small objects.
+//!
+//! The limit counts what is in use, and the process can have more: see `heap_size`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -33,7 +35,14 @@ static COLLECT_AT: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
 const NOT_YET: usize = usize::MAX;
 /// How much the heap grows from there.
 static GROWTH: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
-static LARGEST_SO_FAR: AtomicUsize = AtomicUsize::new(0);
+/// The most pages that were in use at once for small objects, and for large ones.
+static MOST_SMALL: AtomicUsize = AtomicUsize::new(0);
+static MOST_LARGE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread has a `Large`.
+    static LARGE_HERE: Cell<bool> = const { Cell::new(false) };
+}
 
 pub fn set(bytes: usize) {
     let pages = bytes.div_ceil(BYTES_IN_PAGE).min(LARGEST_HEAP_PAGES);
@@ -56,9 +65,10 @@ fn max_pages() -> usize {
     }
 }
 
-/// MMTk keeps the memory that a collection frees, so the process has what the heap had at its largest.
+/// What the process has. MMTk keeps the memory that a collection frees, and what small objects free does not serve
+/// large ones, nor the other way round: so it can be up to twice the limit.
 pub fn heap_size() -> usize {
-    LARGEST_SO_FAR.load(Ordering::Relaxed) * BYTES_IN_PAGE
+    (MOST_SMALL.load(Ordering::Relaxed) + MOST_LARGE.load(Ordering::Relaxed)) * BYTES_IN_PAGE
 }
 
 /// For small objects it is enough to know that the last block went over the limit.
@@ -83,19 +93,33 @@ pub struct Large(#[expect(dead_code)] MutexGuard<'static, ()>);
 
 pub fn lock_large() -> Large {
     static LOCK: Mutex<()> = Mutex::new(());
-    Large(LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+    let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    LARGE_HERE.set(true);
+    Large(guard)
+}
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        LARGE_HERE.set(false);
+    }
 }
 
 impl Large {
+    /// False: MMTk would refuse it for sure, with what is in use now.
     pub fn has_room(&self, bytes: usize) -> bool {
-        // What MMTk asks for: it may have to move the start to align it.
+        heap::get().get_plan().get_reserved_pages() + Self::pages(bytes) <= max_pages()
+    }
+
+    /// False: no collection can make room for it.
+    pub fn can_have_room(&self, bytes: usize) -> bool {
+        Self::pages(bytes) <= max_pages() && (world::can_collect() || self.has_room(bytes))
+    }
+
+    /// What MMTk counts, or up to two pages less: it may have to move the start to align it, and there are 3 bits of
+    /// metadata for each 8 bytes.
+    fn pages(bytes: usize) -> usize {
         let pages = (bytes + Gc::MAX_ALIGNMENT - Gc::MIN_ALIGNMENT).div_ceil(BYTES_IN_PAGE);
-        let used = if world::can_collect() {
-            0
-        } else {
-            heap::get().get_plan().get_reserved_pages()
-        };
-        used + pages <= max_pages()
+        pages + pages / 64 + pages / 32
     }
 }
 
@@ -106,7 +130,7 @@ impl GCTriggerPolicy<Gc> for Trigger {
     fn is_gc_required(
         &self,
         space_full: bool,
-        _space: Option<SpaceStats<Gc>>,
+        space: Option<SpaceStats<Gc>>,
         plan: &dyn Plan<VM = Gc>,
     ) -> bool {
         let reserved = plan.get_reserved_pages();
@@ -122,7 +146,14 @@ impl GCTriggerPolicy<Gc> for Trigger {
         if collect_at == NOT_YET {
             COLLECT_AT.store(reserved + GROWTH.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        LARGEST_SO_FAR.fetch_max(reserved, Ordering::Relaxed);
+        if let Some(space) = space {
+            let most = if LARGE_HERE.get() {
+                &MOST_LARGE
+            } else {
+                &MOST_SMALL
+            };
+            most.fetch_max(space.reserved_pages(), Ordering::Relaxed);
+        }
         false
     }
 

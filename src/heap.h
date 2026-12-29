@@ -27,8 +27,10 @@ void gcm_wait_for_collection(void);
 
 /* In the C part (src/roots.c). */
 
-/* Remembers the stack of this thread, the one that gcm_stop will give. */
-void gcm_find_stack(void);
+bool gcm_is_main_thread(void);
+
+/* Remembers the stack of this thread, the one that gcm_stop will give. False when the system does not tell it. */
+bool gcm_find_stack(void);
 
 /* False when the program runs on a stack of its own, where gcm_stop cannot find the pointers. */
 bool gcm_on_stack(void);

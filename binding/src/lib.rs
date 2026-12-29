@@ -15,7 +15,7 @@ use mmtk::util::{Address, ObjectReference};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gcm_init() {
-    mutator::current();
+    mutator::init();
 }
 
 #[unsafe(no_mangle)]

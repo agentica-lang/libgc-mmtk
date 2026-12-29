@@ -5,28 +5,61 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
-/* The stack of the only thread that collects. Both stay NULL when the system does not tell: then nothing is collected. */
+/* Of glibc: where the stack of the main thread started. */
+extern void *__libc_stack_end;
+
+/* The stack of the only thread that collects, and the limit that it had. */
 static char *stack_low;
 static char *stack_high;
+static rlim_t stack_limit;
 
-void gcm_find_stack(void) {
+bool gcm_is_main_thread(void) {
+  return getpid() == gettid();
+}
+
+static rlim_t current_stack_limit(void) {
+  struct rlimit limit;
+  return getrlimit(RLIMIT_STACK, &limit) == 0 ? limit.rlim_cur : 0;
+}
+
+bool gcm_find_stack(void) {
+  stack_limit = current_stack_limit();
   pthread_attr_t attr;
-  if (pthread_getattr_np(pthread_self(), &attr) != 0) {
-    return;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void *low;
+    size_t size;
+    bool found = pthread_attr_getstack(&attr, &low, &size) == 0;
+    pthread_attr_destroy(&attr);
+    if (found) {
+      stack_low = low;
+      stack_high = stack_low + size;
+      return true;
+    }
   }
-  void *low;
-  size_t size;
-  if (pthread_attr_getstack(&attr, &low, &size) == 0) {
-    stack_low = low;
-    stack_high = stack_low + size;
+  if (!gcm_is_main_thread() || __libc_stack_end == NULL) {
+    return false;
   }
-  pthread_attr_destroy(&attr);
+  /* For the main thread glibc reads /proc, which may not be there. It only has to be no larger than the stack can be. */
+  const rlim_t usual = 8 << 20;
+  stack_high = __libc_stack_end;
+  stack_low = stack_high - (stack_limit < usual ? stack_limit : usual);
+  return true;
+}
+
+static bool is_inside(uintptr_t here) {
+  return here >= (uintptr_t)stack_low && here < (uintptr_t)stack_high;
 }
 
 bool gcm_on_stack(void) {
   uintptr_t here = (uintptr_t)__builtin_frame_address(0);
-  return here >= (uintptr_t)stack_low && here < (uintptr_t)stack_high;
+  if (is_inside(here)) {
+    return true;
+  }
+  /* The stack of the main thread can grow more when the program raises its limit. */
+  return gcm_is_main_thread() && current_stack_limit() != stack_limit && gcm_find_stack() && is_inside(here);
 }
 
 static int add_data(struct dl_phdr_info *info, size_t size, void *arg) {

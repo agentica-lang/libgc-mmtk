@@ -48,6 +48,9 @@ When you write a test:
   or of a result with the address of a variable. Use `volatile`, or define
   `GC_OOM_FUNC_RETURNS_ALIAS` before the include when an out-of-memory function
   returns memory of the program.
+- CI has another version of libgc (8.2.6 in Ubuntu 24.04), with other
+  attributes: there `GC_size` does not take NULL. For a new function, compare its
+  declaration in the tag `v8.2.6` of bdwgc.
 - Both libraries collect during the test. Keep in reach (stack, static data, another
   object) all that has to stay alive.
 - Do not ask that one exact object dies: an old word in the stack can hold it.
@@ -152,6 +155,8 @@ Traps:
   `at_safepoint: false`. Without it MMTk's threads wait for ever.
 - **`request` panics before `initialize_collection`**, which starts the threads:
   `world::request` calls it the first time.
+- **The allocation itself can collect**: what the binding notes about an object
+  before MMTk returns its address is lost, or old, after that collection.
 - **Work goes in packets**: what one `scan_object_and_trace_edges` finds is a
   packet of its own if little else is there, about a microsecond each.
 - **`default-features = false` also drops `log/release_max_level_off`**, and then

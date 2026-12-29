@@ -102,6 +102,20 @@ static void between_larger(void) {
   between_live(6000);
 }
 
+/* exit() has already ended the state of the main thread when it runs this. */
+static void while_exiting(void) {
+  for (size_t i = 0; i < (size_t)LIMIT * 4 / 1000; i++) {
+    if (GC_malloc(1000) == NULL) {
+      _exit(1);
+    }
+  }
+}
+
+static void at_exit(void) {
+  CHECK(GC_malloc(1000) != NULL);
+  CHECK(atexit(while_exiting) == 0);
+}
+
 static void run(void (*program)(void), size_t limit) {
   pid_t child = fork();
   CHECK(child >= 0);
@@ -124,5 +138,6 @@ int main(void) {
   run(between_small, LIMIT);
   run(between_medium, LIMIT);
   run(between_larger, LIMIT);
+  run(at_exit, LIMIT);
   return 0;
 }

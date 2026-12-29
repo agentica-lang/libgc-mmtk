@@ -6,7 +6,6 @@
 enum { LIVE = 4 << 20, NODE = 500 };
 
 static void check_sizes(void) {
-  CHECK(GC_size(NULL) == 0);
   struct node *list = push(NULL, 100, 1);
   for (size_t size = 0; size < 100000; size += size / 7 + 1) {
     void *p = GC_malloc(size);

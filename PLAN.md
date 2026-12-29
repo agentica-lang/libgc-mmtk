@@ -22,16 +22,31 @@ For phase 3, what phase 2 found and did not solve:
 - **Sparse small objects are the largest risk.** Immix frees whole lines of 256
   bytes, so one small live object holds one or two lines. A program that keeps
   one of each 16 objects of 40 bytes, with no limit, has a heap of 36 MB, and of
-  3 MB with libgc (`between_live` in `tests/garbage.c`). MarkSweep reuses each
-  dead cell: measure it with that program too. `alloc_small` and `alloc_in_hole`
-  in `mutator.rs` are only for Immix.
+  3 MB with libgc (`between_live` in `tests/garbage.c`). `alloc_small` and
+  `alloc_in_hole` in `mutator.rs` are only for Immix.
 - **Marking is slower than in libgc**: a list of a million nodes takes some
   90 ms, and 15 ms with libgc. A list is the worst case, one node at a time.
-  An object seen ahead is read twice (`scan` in `mark.rs`); a mark in its header
-  would avoid it.
-- **A small collection costs some 0.4 ms** to wake MMTk's threads, one for each
-  processor, and libgc 0.04 ms. The number of threads and `MIN_GROWTH_PAGES`,
-  the least that the heap grows between two collections, are there to tune.
+- **A small collection costs some 0.4 ms**, and 0.04 ms with libgc: it wakes
+  MMTk's threads, one for each processor.
+- **An allocation of a small object that returns NULL costs two collections.**
+  Only MMTk knows if there is a hole left, and it looks for a block after it.
+
+What to try in phase 3, in this order. These are claims of a review that measured
+nothing:
+
+1. Count the bytes allocated since the last collection, as libgc does. The
+   trigger does not see what goes in the holes, so a sparse heap grows before it
+   collects: it can be the reason of the 12 times larger heap.
+2. Look up `word - 1` instead of one more byte in each object (`size_for`). That
+   byte costs 16 for objects of 8, 24, 40 and 56 bytes. The end of a full object
+   is 8 modulo 16, on the header of the next one, so nothing else is there.
+3. Set `no_finalizer` and `no_reference_types`, and use 1, 2 or 4 threads: less
+   work and fewer threads to wake in a small collection.
+4. Mark in a free bit of the header an object that `scan` in `mark.rs` saw
+   ahead: now it is read twice.
+5. Reject early a word that is no pointer, with the range of the heap in use:
+   now the range is that of all the addresses that MMTk reserves.
+6. The plan MarkSweep, which reuses each dead cell and not lines.
 
 ## What MMTk gives, and what it does not
 
@@ -76,7 +91,8 @@ Read in the source of `mmtk` 0.33.0. Nothing there makes the idea fail.
   that it moves from one object to another can be missed. `gc.h` says it to the
   programs.
 - **Fork.** The child has no thread of MMTk, so it collects only if the parent
-  never did. `prepare_to_fork` and `after_fork` are for phase 4.
+  never did. A thread that does not use the library waits for the end of a
+  collection before it forks. `prepare_to_fork` and `after_fork` are for phase 4.
 - **Other stacks.** On a stack that the program made (a coroutine) nothing is
   collected, because the binding does not know its bounds. libgc has functions
   to tell it the stack.
@@ -104,7 +120,7 @@ Read in the source of `mmtk` 0.33.0. Nothing there makes the idea fail.
   most). A program under `ulimit -v` cannot start.
 - **Free memory stays in the process.** The limit and the policy count the pages
   in use, and what the small objects free does not serve the large ones, so a
-  process can have more than its limit. Neither Immix nor the space of large
+  process can have up to twice its limit (`GC_get_heap_size` says it). Neither Immix nor the space of large
   objects gives free pages back, so a process stays at its largest size. libgc
   does give them back, and a program such as Agentica needs that by default, so
   it can decide the experiment and it is part of phase 3. Two ways, neither

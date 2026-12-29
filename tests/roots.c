@@ -121,6 +121,30 @@ static void check_interior(size_t divisor) {
   }
 }
 
+/* A large object whose own allocation collects, and then only a pointer far inside it. */
+static void check_new_large(void) {
+  enum { SIZE = 30 << 20, INSIDE = 20 << 20 };
+  static unsigned char *inside;
+  for (int round = 0; round < 3; round++) {
+    /* The heap grows a little between two collections, so one of these allocations collects, and not always the same. */
+    for (int i = 0; i <= round; i++) {
+      unsigned char *p = GC_malloc_atomic(SIZE);
+      CHECK(p != NULL);
+      p[INSIDE - 1] = p[INSIDE] = p[INSIDE + 1] = 7;
+      inside = p + INSIDE;
+    }
+    clear_stack();
+    GC_gcollect();
+    for (int i = 0; i < 3; i++) {
+      unsigned char *other = GC_malloc_atomic(SIZE);
+      CHECK(other != NULL);
+      other[INSIDE - 1] = other[INSIDE] = other[INSIDE + 1] = 9;
+    }
+    CHECK(inside[-1] == 7 && inside[0] == 7 && inside[1] == 7);
+  }
+  inside = NULL;
+}
+
 /* Integers that look like pointers: to what was freed, to memory never used, and to nowhere. */
 static void check_wild(void) {
   enum { WORDS = 100000 };
@@ -151,6 +175,15 @@ __attribute__((noinline)) static void start_deep(struct node *volatile *of_calle
   frame[1] = frame[0];
 }
 
+/* Without it all the others would pass with a collector that frees nothing. */
+static void check_frees(void) {
+  enum { BOUND = 200 << 20 };
+  for (size_t total = 0; total < (size_t)BOUND * 2; total += 1000) {
+    CHECK(GC_malloc(1000) != NULL);
+  }
+  CHECK(GC_get_heap_size() < BOUND);
+}
+
 int main(void) {
   struct node *volatile mine = NULL;
   start_deep(&mine);
@@ -161,7 +194,9 @@ int main(void) {
   check_static();
   check_interior(1);
   check_interior(2);
+  check_new_large();
   check_wild();
+  check_frees();
   CHECK(check_list(mine) == OBJECTS);
   return 0;
 }
