@@ -21,6 +21,9 @@ const HEADER_BYTES: usize = ALIGNMENT;
 
 /// A larger object goes to MMTk's space of large objects.
 pub const MAX_SMALL: usize = IMMIX_CONSTRAINTS.max_non_los_default_alloc_bytes;
+/// Of MMTk's Immix, which takes memory in blocks and uses it again in lines.
+pub const BLOCK: usize = MAX_SMALL * 2;
+pub const LINE: usize = 256;
 
 /// Where all the objects of one kind are. A word outside is no pointer.
 pub struct Span {
@@ -29,10 +32,12 @@ pub struct Span {
 }
 
 impl Span {
-    const EMPTY: Self = Self {
-        start: AtomicUsize::new(usize::MAX),
-        end: AtomicUsize::new(0),
-    };
+    const fn empty() -> Self {
+        Self {
+            start: AtomicUsize::new(usize::MAX),
+            end: AtomicUsize::new(0),
+        }
+    }
 
     pub fn add(&self, start: usize, end: usize) {
         self.start.fetch_min(start, Ordering::Relaxed);
@@ -54,8 +59,8 @@ impl Span {
 }
 
 /// Only whole chunks that MMTk gave.
-pub static SMALL: Span = Span::EMPTY;
-pub static LARGE: Span = Span::EMPTY;
+pub static SMALL: Span = Span::empty();
+pub static LARGE: Span = Span::empty();
 
 /// One byte more than the program needs, as in libgc: a pointer to the end of an object is still inside it, and an object
 /// of size 0 has an address of its own.
@@ -99,7 +104,11 @@ const POINTER_FREE: usize = 1;
 pub unsafe fn init_large(start: Address, size: usize, pointer_free: bool) -> ObjectReference {
     // SAFETY: the header is the first word of the caller's bytes, and the object is after it, aligned and not null.
     unsafe {
-        start.store(size | usize::from(pointer_free) * POINTER_FREE);
+        start.store(if pointer_free {
+            size | POINTER_FREE
+        } else {
+            size
+        });
         ObjectReference::from_raw_address_unchecked(start + HEADER_BYTES)
     }
 }

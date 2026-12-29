@@ -6,6 +6,7 @@ mod limit;
 mod mark;
 mod mutator;
 mod object;
+mod unused;
 mod vm;
 mod world;
 

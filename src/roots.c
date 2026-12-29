@@ -27,6 +27,10 @@ void *gcm_reserve(size_t bytes) {
   return table;
 }
 
+void gcm_give_back(void *start, size_t bytes) {
+  madvise(start, bytes, MADV_DONTNEED);
+}
+
 bool gcm_is_main_thread(void) {
   return getpid() == gettid();
 }

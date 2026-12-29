@@ -127,7 +127,8 @@ fn find_large(word: usize) -> Option<ObjectReference> {
     let address = unsafe { Address::from_usize(word) };
     let most = LARGEST.load(Ordering::Relaxed);
     memory_manager::find_object_from_internal_pointer(address, most)
-        .filter(|object| !object.is_reachable())
+        // MMTk also takes an address in the header, as the one of LARGE itself, that is in the static data.
+        .filter(|object| address >= object.to_raw_address() && !object.is_reachable())
 }
 
 #[inline(always)]

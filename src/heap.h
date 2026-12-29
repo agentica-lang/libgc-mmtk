@@ -36,6 +36,9 @@ void gcm_wait_for_collection(void);
 /* Addresses for a table, that take memory only where they are written. NULL when there are none. */
 void *gcm_reserve(size_t bytes);
 
+/* The system can have the memory of these whole pages. They stay mapped, and are zero when they are used again. */
+void gcm_give_back(void *start, size_t bytes);
+
 bool gcm_is_main_thread(void);
 
 /* Remembers the stack of this thread, the one that gcm_stop will give. False when the system does not tell it. */

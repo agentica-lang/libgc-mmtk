@@ -18,7 +18,7 @@ use mmtk::util::os::{OS, OSMemory};
 use mmtk::vm::VMBinding;
 
 use crate::vm::Gc;
-use crate::{heap, mark, world};
+use crate::{heap, mark, unused, world};
 
 /// 1 TB. MMTk reserves for each space twice the largest heap, when it starts, and has room for 2 TB.
 const LARGEST_HEAP_PAGES: usize = (1 << 40) / BYTES_IN_PAGE;
@@ -36,7 +36,9 @@ static FULL: AtomicBool = AtomicBool::new(false);
 /// Bytes given to the program since the last collection, also in the holes of blocks in use, and how many start the next.
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 static COLLECT_AFTER: AtomicUsize = AtomicUsize::new(MIN_BETWEEN);
-/// The most pages that were in use at once for small objects, and for large ones.
+/// The program asked for the collection.
+static BY_PROGRAM: AtomicBool = AtomicBool::new(false);
+/// The most pages that were in use at once for small objects, and for large ones, less what went back to the system.
 static MOST_SMALL: AtomicUsize = AtomicUsize::new(0);
 static MOST_LARGE: AtomicUsize = AtomicUsize::new(0);
 
@@ -81,14 +83,18 @@ fn max_pages() -> usize {
     }
 }
 
-/// What the process has. MMTk keeps the memory that a collection frees, and what small objects free does not serve
-/// large ones, nor the other way round: so it can be up to twice the limit.
+/// What the process has. The memory that a collection frees stays for some more of them (unused.rs), and what small objects
+/// free does not serve large ones, nor the other way round: so it can be up to twice the limit.
 pub fn heap_size() -> usize {
     (MOST_SMALL.load(Ordering::Relaxed) + MOST_LARGE.load(Ordering::Relaxed)) * BYTES_IN_PAGE
 }
 
 pub fn allocated(bytes: usize) {
     ALLOCATED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub fn asked_by_program() {
+    BY_PROGRAM.store(true, Ordering::Relaxed);
 }
 
 /// It is time to collect.
@@ -184,7 +190,11 @@ impl GCTriggerPolicy<Gc> for Trigger {
     fn on_gc_end(&self, _mmtk: &'static MMTK<Gc>) {
         let after = growth(&mark::take_live()).max(MIN_BETWEEN);
         COLLECT_AFTER.store(after, Ordering::Relaxed);
-        ALLOCATED.store(0, Ordering::Relaxed);
+        let allocated = ALLOCATED.swap(0, Ordering::Relaxed);
+        let by_program = BY_PROGRAM.swap(false, Ordering::Relaxed);
+        let kept = unused::give_back((!by_program).then_some(allocated));
+        MOST_SMALL.fetch_min(kept.small_pages, Ordering::Relaxed);
+        MOST_LARGE.fetch_min(kept.large_pages, Ordering::Relaxed);
     }
 
     fn is_heap_full(&self, plan: &dyn Plan<VM = Gc>) -> bool {

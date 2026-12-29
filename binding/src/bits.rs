@@ -145,6 +145,17 @@ impl<const STEP: usize> Table<STEP> {
         }
     }
 
+    /// No bit of `start..start + bytes` is set. They are multiples of 512.
+    ///
+    /// # Safety
+    /// As `word`, for all that range.
+    pub unsafe fn is_clear(&self, start: usize, bytes: usize) -> bool {
+        // SAFETY: as the caller says.
+        (start..start + bytes)
+            .step_by(IN_WORD)
+            .all(|address| unsafe { self.word(address) } == 0)
+    }
+
     /// The last bit set in `lowest..=address`, as the address that it stands for. It may find one a little before.
     ///
     /// # Safety

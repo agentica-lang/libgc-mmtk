@@ -9,13 +9,11 @@ use mmtk::util::{Address, ObjectReference, OpaquePointer, VMMutatorThread, VMThr
 use mmtk::{AllocationSemantics, Mutator, MutatorContext};
 
 use crate::bits::ENDS;
+use crate::object::{BLOCK, LINE};
 use crate::vm::Gc;
-use crate::{heap, limit, mark, object, world};
+use crate::{heap, limit, mark, object, unused, world};
 
 const SMALL: AllocationSemantics = AllocationSemantics::Default;
-/// Of MMTk's Immix.
-const LINE: usize = 256;
-const BLOCK: usize = object::MAX_SMALL * 2;
 
 thread_local! {
     static MUTATOR: Cell<*mut Mutator<Gc>> = const { Cell::new(null_mut()) };
@@ -93,6 +91,7 @@ pub fn collect() {
     let thread = current().get().get_tls();
     let heap = heap::get();
     if world::request(heap) {
+        limit::asked_by_program();
         let done = heap.handle_user_collection_request(thread, true, true);
         assert!(done, "MMTk refused to collect");
     }
@@ -138,6 +137,10 @@ pub fn alloc(bytes: usize, pointer_free: bool) -> Option<ObjectReference> {
     let start = alloc_large(mine, size)?;
     // SAFETY: MMTk just gave these bytes to this call.
     let object = unsafe { object::init_large(start, size, pointer_free) };
+    unused::took_large(
+        object.to_raw_address().as_usize(),
+        (start + size).as_usize(),
+    );
     memory_manager::post_alloc(current().get(), object, size, AllocationSemantics::Los);
     Some(object)
 }
@@ -229,6 +232,9 @@ fn alloc_small(mut mine: Mine, size: usize) -> Option<Address> {
 /// MMTk gave `start`, in a new hole or in a block for objects of more than a line. Returns how much more the program has.
 fn took(start: Address, size: usize, hole: &BumpPointer) -> usize {
     mark::allocated_hole(start);
+    if start.is_aligned_to(BLOCK) {
+        unused::took_block(start.as_usize());
+    }
     let end = if hole.cursor == start + size {
         hole.limit
     } else if start.is_aligned_to(BLOCK) {
