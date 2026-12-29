@@ -13,6 +13,7 @@ use mmtk::memory_manager;
 use mmtk::util::{Address, VMThread};
 use mmtk::{MMTK, Mutator};
 
+use crate::mark;
 use crate::vm::Gc;
 
 unsafe extern "C" {
@@ -36,6 +37,7 @@ enum Obstacle {
     Forked,
     OtherStack,
     NoWorkers,
+    NothingYet,
 }
 
 impl Obstacle {
@@ -46,6 +48,8 @@ impl Obstacle {
             return;
         }
         let why = match self {
+            // There is nothing to collect.
+            Obstacle::NothingYet => return,
             Obstacle::UnknownStack => "the system does not tell where the stack is",
             Obstacle::SecondThread => "more than one thread has used the library",
             Obstacle::Forked => "this is the child of a fork, and the parent had collected",
@@ -135,6 +139,8 @@ impl World {
             Some(Obstacle::NoWorkers)
         } else if self.threads != 1 {
             Some(Obstacle::SecondThread)
+        } else if mark::roots().is_none() {
+            Some(Obstacle::NothingYet)
         } else if !self.stack_known {
             Some(Obstacle::UnknownStack)
         } else if !gcm_on_stack() {

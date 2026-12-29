@@ -7,6 +7,10 @@ An experiment: the API of the [Boehm collector](https://github.com/bdwgc/bdwgc)
 grows. [gc.h](include/gc.h) says what a program must respect. This repository starts with a small
 spike, to learn whether it is worth building. [PLAN.md](PLAN.md) has the phases.
 
+On a 4-core x86 laptop-class CPU, with MMTk 0.33.0 against libgc 8.2.12, it takes the same time as libgc with small
+objects that die soon, 1.4 to 1.6 times its time with buffers, a large live heap and sparse objects, and 1.4 to 8 times
+its memory ([bench/results.md](bench/results.md)). The advice of [PLAN.md](PLAN.md) is to stop here.
+
 ## Build
 
 `make` builds `build/libgc-mmtk.a`. It needs a C compiler and Rust.

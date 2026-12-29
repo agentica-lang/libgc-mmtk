@@ -8,15 +8,17 @@ use mmtk::util::alloc::{AllocationOptions, BumpPointer, ImmixAllocator};
 use mmtk::util::{Address, ObjectReference, OpaquePointer, VMMutatorThread, VMThread};
 use mmtk::{AllocationSemantics, Mutator, MutatorContext};
 
+use crate::bits::ENDS;
+use crate::object::{BLOCK, LINE};
 use crate::vm::Gc;
-use crate::{heap, limit, mark, object, world};
+use crate::{heap, limit, mark, object, unused, world};
 
 const SMALL: AllocationSemantics = AllocationSemantics::Default;
-/// Of MMTk's Immix.
-const LINE: usize = 256;
 
 thread_local! {
     static MUTATOR: Cell<*mut Mutator<Gc>> = const { Cell::new(null_mut()) };
+    /// In MUTATOR: the hole where it puts its next small object.
+    static HOLE: Cell<*mut BumpPointer> = const { Cell::new(null_mut()) };
     static UNBIND: Unbind = const { Unbind };
 }
 
@@ -24,6 +26,7 @@ struct Unbind;
 
 impl Drop for Unbind {
     fn drop(&mut self) {
+        HOLE.set(null_mut());
         let mutator = MUTATOR.replace(null_mut());
         if !mutator.is_null() {
             // SAFETY: `bind` got the pointer from Box::into_raw, and the replace above took it from this thread. The
@@ -59,6 +62,9 @@ fn bind() -> Mine {
     });
     drop(large);
     MUTATOR.set(mutator);
+    // From `mutator` and not from the reference, which does not live as long.
+    let offset = std::ptr::from_mut(hole(Mine(mutator).get())).addr() - mutator.addr();
+    HOLE.set(mutator.wrapping_byte_add(offset).cast());
     // Not for the main thread: exit() would take its state away, and then run the functions of atexit.
     if !world::gcm_is_main_thread() {
         // This fails when the thread is ending and Unbind already ran: that mutator is never given back.
@@ -85,29 +91,63 @@ pub fn collect() {
     let thread = current().get().get_tls();
     let heap = heap::get();
     if world::request(heap) {
+        limit::asked_by_program();
         let done = heap.handle_user_collection_request(thread, true, true);
         assert!(done, "MMTk refused to collect");
     }
 }
 
+/// None: there is no room at hand, or it is a large object, or the first of the thread.
+#[inline(always)]
+pub fn alloc_fast(bytes: usize, pointer_free: bool) -> Option<ObjectReference> {
+    let hole = HOLE.get();
+    if hole.is_null() {
+        return None;
+    }
+    let size = object::small_size_for(bytes)?;
+    // SAFETY: `bind` got it from MUTATOR, that lives until the thread ends, and only this thread uses it while it is not
+    // stopped. MMTk's holes are zeroed, `took` cleared their ENDS, and all that goes there is a multiple of 16 bytes.
+    unsafe {
+        let start = (*hole).cursor;
+        if start + size > (*hole).limit {
+            return None;
+        }
+        (*hole).cursor = start + size;
+        Some(object::init_small(start, size, pointer_free))
+    }
+}
+
 pub fn alloc(bytes: usize, pointer_free: bool) -> Option<ObjectReference> {
-    let size = object::size_for(bytes)?;
-    let mut mine = current();
-    let (start, semantics) = if size > object::MAX_SMALL {
-        (alloc_large(mine, size)?, AllocationSemantics::Los)
-    } else {
+    let mine = current();
+    if mark::roots().is_none() {
+        // SAFETY: as below.
+        let object = alloc_small(mine, object::ALIGNMENT)
+            .map(|start| unsafe { object::init_small(start, object::ALIGNMENT, true) });
+        object.into_iter().for_each(mark::set_roots);
+    }
+    if let Some(size) = object::small_size_for(bytes) {
         if !limit::has_room_for_small() {
             return None;
         }
-        (alloc_small(mine, size)?, SMALL)
-    };
-    // SAFETY: MMTk just gave these `size` bytes to this call, and their payload is aligned as asked.
-    let object = unsafe { object::init(start, size, pointer_free) };
-    memory_manager::post_alloc(mine.get(), object, size, semantics);
+        let start = alloc_small(mine, size)?;
+        // SAFETY: MMTk just gave these bytes to this call, and `took` cleared their ENDS.
+        return Some(unsafe { object::init_small(start, size, pointer_free) });
+    }
+    let size = object::large_size_for(bytes)?;
+    let start = alloc_large(mine, size)?;
+    // SAFETY: MMTk just gave these bytes to this call.
+    let object = unsafe { object::init_large(start, size, pointer_free) };
+    unused::took_large(
+        object.to_raw_address().as_usize(),
+        (start + size).as_usize(),
+    );
+    memory_manager::post_alloc(current().get(), object, size, AllocationSemantics::Los);
     Some(object)
 }
 
 fn alloc_large(mine: Mine, size: usize) -> Option<Address> {
+    limit::allocated(size);
+    collect_if_due(mine);
     let large = limit::lock_large();
     if !large.can_have_room(size) {
         return None;
@@ -117,8 +157,14 @@ fn alloc_large(mine: Mine, size: usize) -> Option<Address> {
         || large.has_room(size),
     )?;
     // After the collection that it may have started, which forgets the sizes of what it did not see.
-    mark::allocated_large(size);
+    mark::allocated_large(start, size);
     Some(start)
+}
+
+fn collect_if_due(mut mine: Mine) {
+    if limit::is_due() {
+        memory_manager::gc_poll(heap::get(), mine.get().get_tls());
+    }
 }
 
 /// Tries, collects, and tries again if there may be room. When that fails too there is one more collection, that gives
@@ -150,7 +196,7 @@ fn slow_alloc(mut mine: Mine, size: usize, semantics: AllocationSemantics) -> Op
         mine.get(),
         size,
         object::ALIGNMENT,
-        object::HEADER_BYTES,
+        0,
         semantics,
         options,
     );
@@ -163,23 +209,42 @@ fn hole(mutator: &mut Mutator<Gc>) -> &mut BumpPointer {
     &mut allocator.bump_pointer
 }
 
-/// `HEADER_BYTES` is also the most that the alignment takes.
 fn fits(hole: &BumpPointer, size: usize) -> bool {
-    hole.cursor + size + object::HEADER_BYTES <= hole.limit
+    hole.cursor + size <= hole.limit
 }
 
 fn alloc_small(mut mine: Mine, size: usize) -> Option<Address> {
     if fits(hole(mine.get()), size) {
-        let (align, offset) = (object::ALIGNMENT, object::HEADER_BYTES);
-        let start = memory_manager::alloc(mine.get(), size, align, offset, SMALL);
-        return Some(start);
+        return slow_alloc(mine, size, SMALL);
     }
+    collect_if_due(mine);
     // There may always be a hole, and only MMTk knows.
     let may_have_room = || true;
-    if size + object::HEADER_BYTES <= LINE {
-        return collecting(|| slow_alloc(mine, size, SMALL), may_have_room);
+    let start = if size <= LINE {
+        collecting(|| slow_alloc(mine, size, SMALL), may_have_room)
+    } else {
+        collecting(|| alloc_in_hole(mine, size), may_have_room)
+    }?;
+    limit::allocated(took(start, size, hole(mine.get())));
+    Some(start)
+}
+
+/// MMTk gave `start`, in a new hole or in a block for objects of more than a line. Returns how much more the program has.
+fn took(start: Address, size: usize, hole: &BumpPointer) -> usize {
+    mark::allocated_hole(start);
+    if start.is_aligned_to(BLOCK) {
+        unused::took_block(start.as_usize());
     }
-    collecting(|| alloc_in_hole(mine, size), may_have_room)
+    let end = if hole.cursor == start + size {
+        hole.limit
+    } else if start.is_aligned_to(BLOCK) {
+        start + BLOCK
+    } else {
+        return 0;
+    };
+    // SAFETY: only this thread uses the hole or the block, which are whole lines, and nothing else is there yet.
+    unsafe { ENDS.clear(start, end) };
+    end - start
 }
 
 /// MMTk puts objects of up to a line in the holes of the blocks in use, but larger ones only in empty blocks. As
@@ -192,14 +257,16 @@ fn alloc_in_hole(mut mine: Mine, size: usize) -> Option<Address> {
         usize::MAX
     };
     for _ in 0..holes {
-        let hole = hole(mine.get());
+        let hole = self::hole(mine.get());
         if fits(hole, size) {
             break;
         }
         // With no room left, the smallest object makes MMTk go to the next hole, or to an empty block when there is
         // none. Nothing marks that object, so its bytes are free again after a collection.
         hole.cursor = hole.limit;
-        slow_alloc(mine, object::ALIGNMENT, SMALL)?;
+        let start = slow_alloc(mine, object::ALIGNMENT, SMALL)?;
+        // The object may not fit here, and smaller ones that come later do.
+        took(start, object::ALIGNMENT, self::hole(mine.get()));
     }
     slow_alloc(mine, size, SMALL)
 }

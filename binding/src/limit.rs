@@ -18,24 +18,27 @@ use mmtk::util::os::{OS, OSMemory};
 use mmtk::vm::VMBinding;
 
 use crate::vm::Gc;
-use crate::{heap, mark, world};
+use crate::{heap, mark, unused, world};
 
 /// 1 TB. MMTk reserves for each space twice the largest heap, when it starts, and has room for 2 TB.
 const LARGEST_HEAP_PAGES: usize = (1 << 40) / BYTES_IN_PAGE;
 
-/// The least that the heap grows between two collections: 4 MB.
-const MIN_GROWTH_PAGES: usize = (4 << 20) / BYTES_IN_PAGE;
+/// The least that a program allocates between two collections, and the most with LIVE_GROWTH.
+const MIN_BETWEEN: usize = 4 << 20;
+const MAX_BETWEEN: usize = 256 << 20;
+
+/// See `GC_set_live_growth`.
+static LIVE_GROWTH: AtomicUsize = AtomicUsize::new(0);
 
 static MAX_PAGES: AtomicUsize = AtomicUsize::new(0);
 static FULL: AtomicBool = AtomicBool::new(false);
 
-/// The size of the heap that starts the next collection.
-static COLLECT_AT: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
-/// In COLLECT_AT, after a collection: the first allocation that takes pages, of any size, passes and sets it.
-const NOT_YET: usize = usize::MAX;
-/// How much the heap grows from there.
-static GROWTH: AtomicUsize = AtomicUsize::new(MIN_GROWTH_PAGES);
-/// The most pages that were in use at once for small objects, and for large ones.
+/// Bytes given to the program since the last collection, also in the holes of blocks in use, and how many start the next.
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static COLLECT_AFTER: AtomicUsize = AtomicUsize::new(MIN_BETWEEN);
+/// The program asked for the collection.
+static BY_PROGRAM: AtomicBool = AtomicBool::new(false);
+/// The most pages that were in use at once for small objects, and for large ones, less what went back to the system.
 static MOST_SMALL: AtomicUsize = AtomicUsize::new(0);
 static MOST_LARGE: AtomicUsize = AtomicUsize::new(0);
 
@@ -47,6 +50,21 @@ thread_local! {
 pub fn set(bytes: usize) {
     let pages = bytes.div_ceil(BYTES_IN_PAGE).min(LARGEST_HEAP_PAGES);
     MAX_PAGES.store(pages, Ordering::Relaxed);
+}
+
+pub fn set_live_growth(times: usize) {
+    LIVE_GROWTH.store(times, Ordering::Relaxed);
+}
+
+/// How much the program allocates until the next collection. The rule of libgc is a third of what a collection has to
+/// look at, where memory without pointers counts for little.
+fn growth(live: &mark::Live) -> usize {
+    match LIVE_GROWTH.load(Ordering::Relaxed) {
+        0 => (2 * live.with_pointers + live.pointer_free / 4) / 3,
+        times => (live.with_pointers + live.pointer_free)
+            .saturating_mul(times)
+            .min(MAX_BETWEEN),
+    }
 }
 
 /// Without a limit it is the memory of the machine: MMTk ends the process when the system refuses it memory.
@@ -65,10 +83,23 @@ fn max_pages() -> usize {
     }
 }
 
-/// What the process has. MMTk keeps the memory that a collection frees, and what small objects free does not serve
-/// large ones, nor the other way round: so it can be up to twice the limit.
+/// What the process has. The memory that a collection frees stays for some more of them (unused.rs), and what small objects
+/// free does not serve large ones, nor the other way round: so it can be up to twice the limit.
 pub fn heap_size() -> usize {
     (MOST_SMALL.load(Ordering::Relaxed) + MOST_LARGE.load(Ordering::Relaxed)) * BYTES_IN_PAGE
+}
+
+pub fn allocated(bytes: usize) {
+    ALLOCATED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub fn asked_by_program() {
+    BY_PROGRAM.store(true, Ordering::Relaxed);
+}
+
+/// It is time to collect.
+pub fn is_due() -> bool {
+    ALLOCATED.load(Ordering::Relaxed) >= COLLECT_AFTER.load(Ordering::Relaxed)
 }
 
 /// For small objects it is enough to know that the last block went over the limit.
@@ -125,7 +156,8 @@ impl Large {
     }
 }
 
-/// MMTk asks it each time that a thread takes a block or a large object, when it has just counted its pages.
+/// MMTk asks it each time that a thread takes a block or a large object, when it has just counted its pages, and
+/// mutator.rs without a space.
 pub struct Trigger;
 
 impl GCTriggerPolicy<Gc> for Trigger {
@@ -137,16 +169,12 @@ impl GCTriggerPolicy<Gc> for Trigger {
     ) -> bool {
         let reserved = plan.get_reserved_pages();
         let full = reserved > max_pages();
-        let collect_at = COLLECT_AT.load(Ordering::Relaxed);
-        let wanted = space_full || full || reserved > collect_at;
+        let wanted = space_full || full || (space.is_none() && is_due());
         if wanted && world::request(heap::get()) {
             return true;
         }
         if full {
             FULL.store(true, Ordering::Relaxed);
-        }
-        if collect_at == NOT_YET {
-            COLLECT_AT.store(reserved + GROWTH.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         if let Some(space) = space {
             let most = if LARGE_HERE.get() {
@@ -159,12 +187,14 @@ impl GCTriggerPolicy<Gc> for Trigger {
         false
     }
 
-    /// As libgc: a third of what a collection has to look at, where memory without pointers counts for little.
     fn on_gc_end(&self, _mmtk: &'static MMTK<Gc>) {
-        let live = mark::take_live();
-        let growth = (2 * live.with_pointers + live.pointer_free / 4) / 3 / BYTES_IN_PAGE;
-        GROWTH.store(growth.max(MIN_GROWTH_PAGES), Ordering::Relaxed);
-        COLLECT_AT.store(NOT_YET, Ordering::Relaxed);
+        let after = growth(&mark::take_live()).max(MIN_BETWEEN);
+        COLLECT_AFTER.store(after, Ordering::Relaxed);
+        let allocated = ALLOCATED.swap(0, Ordering::Relaxed);
+        let by_program = BY_PROGRAM.swap(false, Ordering::Relaxed);
+        let kept = unused::give_back((!by_program).then_some(allocated));
+        MOST_SMALL.fetch_min(kept.small_pages, Ordering::Relaxed);
+        MOST_LARGE.fetch_min(kept.large_pages, Ordering::Relaxed);
     }
 
     fn is_heap_full(&self, plan: &dyn Plan<VM = Gc>) -> bool {

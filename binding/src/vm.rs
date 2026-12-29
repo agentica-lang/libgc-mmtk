@@ -16,9 +16,6 @@ use crate::{heap, limit, mark, object, world};
 const NEVER_MOVES: &str = "objects do not move";
 const NO_REFERENCES: &str = "MMTk knows of no weak reference or finalizer";
 
-/// How many objects one of MMTk's threads takes at a time.
-const ROOTS_IN_PACKET: usize = 4096;
-
 #[derive(Default)]
 pub struct Gc;
 
@@ -31,7 +28,7 @@ impl VMBinding for Gc {
     type VMSlot = SimpleSlot;
     type VMMemorySlice = UnimplementedMemorySlice;
 
-    const MIN_ALIGNMENT: usize = object::HEADER_BYTES;
+    const MIN_ALIGNMENT: usize = object::ALIGNMENT;
     const MAX_ALIGNMENT: usize = object::ALIGNMENT;
     const ALIGNMENT_VALUE: u8 = 0;
 }
@@ -96,7 +93,8 @@ impl ActivePlan<Gc> for Gc {
 
 impl Scanning<Gc> for Gc {
     /// A slot would have to hold an object, and here it holds any address inside one.
-    fn support_slot_enqueuing(_worker: VMWorkerThread, _object: ObjectReference) -> bool {
+    fn support_slot_enqueuing(worker: VMWorkerThread, object: ObjectReference) -> bool {
+        mark::will_scan(worker, object);
         false
     }
 
@@ -120,7 +118,7 @@ impl Scanning<Gc> for Gc {
 
     fn notify_initial_thread_scan_complete(_partial: bool, _worker: VMWorkerThread) {}
 
-    /// The stack is one more of the roots below.
+    /// The stack is one more of the roots of `mark`.
     fn scan_roots_in_mutator_thread(
         _worker: VMWorkerThread,
         _mutator: &'static mut Mutator<Gc>,
@@ -132,16 +130,7 @@ impl Scanning<Gc> for Gc {
         _worker: VMWorkerThread,
         mut factory: impl RootsWorkFactory<SimpleSlot>,
     ) {
-        let mut objects = Vec::new();
-        for root in world::take_roots() {
-            mark::scan_root(root, |object| {
-                objects.push(object);
-                if objects.len() == ROOTS_IN_PACKET {
-                    factory.create_process_pinning_roots_work(std::mem::take(&mut objects));
-                }
-            });
-        }
-        factory.create_process_pinning_roots_work(objects);
+        factory.create_process_pinning_roots_work(mark::roots().into_iter().collect());
     }
 
     fn supports_return_barrier() -> bool {

@@ -1,4 +1,5 @@
 #include "gc.h"
+#include "gc_mmtk.h"
 
 #include "heap.h"
 
@@ -16,7 +17,7 @@ void GC_init(void) {
   gcm_init();
 }
 
-static inline void *alloc(size_t bytes, bool pointer_free) {
+__attribute__((noinline)) static void *alloc_slow(size_t bytes, bool pointer_free) {
   int before = errno;
   void *p = gcm_alloc(bytes, pointer_free);
   errno = before;
@@ -24,6 +25,11 @@ static inline void *alloc(size_t bytes, bool pointer_free) {
     return atomic_load(&oom_fn)(bytes);
   }
   return p;
+}
+
+static inline void *alloc(size_t bytes, bool pointer_free) {
+  void *p = gcm_alloc_fast(bytes, pointer_free);
+  return __builtin_expect(p != NULL, 1) ? p : alloc_slow(bytes, pointer_free);
 }
 
 void *GC_malloc(size_t bytes) {
@@ -36,6 +42,10 @@ void *GC_malloc_atomic(size_t bytes) {
 
 void GC_set_max_heap_size(GC_word bytes) {
   gcm_set_max_heap(bytes);
+}
+
+void GC_set_live_growth(unsigned times) {
+  gcm_set_live_growth(times);
 }
 
 void GC_set_oom_fn(GC_oom_func fn) {

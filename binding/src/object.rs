@@ -1,6 +1,8 @@
-//! An object: one header word, then the bytes of the program. The program's pointer is MMTk's object reference.
+//! An object. The program's pointer is MMTk's object reference.
+//!
+//! A small one has no header: what is known of it is in `bits.rs`. A large one, that has pages of its own, has one.
 
-use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mmtk::plan::IMMIX_CONSTRAINTS;
 use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
@@ -10,48 +12,137 @@ use mmtk::vm::{
     VMLocalLOSMarkNurserySpec, VMLocalMarkBitSpec,
 };
 
+use crate::bits::{ENDS, OBJECTS};
 use crate::vm::Gc;
 
 pub const ALIGNMENT: usize = 16;
-pub const HEADER_BYTES: usize = size_of::<usize>();
+/// Of a large object.
+const HEADER_BYTES: usize = ALIGNMENT;
 
 /// A larger object goes to MMTk's space of large objects.
 pub const MAX_SMALL: usize = IMMIX_CONSTRAINTS.max_non_los_default_alloc_bytes;
+/// Of MMTk's Immix, which takes memory in blocks and uses it again in lines.
+pub const BLOCK: usize = MAX_SMALL * 2;
+pub const LINE: usize = 256;
 
-/// The header is the size of the whole object, a multiple of `ALIGNMENT`, with this in its low bits.
-const POINTER_FREE: usize = 1;
-const SIZE_MASK: usize = !(ALIGNMENT - 1);
+/// Where all the objects of one kind are. A word outside is no pointer.
+pub struct Span {
+    start: AtomicUsize,
+    end: AtomicUsize,
+}
 
-/// One byte more than the header and the program need: a pointer to the end of an object is still inside it, as
-/// in libgc, and an object of size 0 has an address of its own.
-pub fn size_for(bytes: usize) -> Option<usize> {
-    bytes
-        .checked_add(HEADER_BYTES + 1)?
-        .checked_next_multiple_of(ALIGNMENT)
+impl Span {
+    const fn empty() -> Self {
+        Self {
+            start: AtomicUsize::new(usize::MAX),
+            end: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn add(&self, start: usize, end: usize) {
+        self.start.fetch_min(start, Ordering::Relaxed);
+        self.end.fetch_max(end, Ordering::Relaxed);
+    }
+
+    pub fn start(&self) -> usize {
+        self.start.load(Ordering::Relaxed)
+    }
+
+    pub fn end(&self) -> usize {
+        self.end.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn has(&self, address: usize) -> bool {
+        address >= self.start() && address < self.end()
+    }
+}
+
+/// Only whole chunks that MMTk gave.
+pub static SMALL: Span = Span::empty();
+pub static LARGE: Span = Span::empty();
+
+/// One byte more than the program needs, as in libgc: a pointer to the end of an object is still inside it, and an object
+/// of size 0 has an address of its own.
+#[inline(always)]
+fn size_with_end(bytes: usize) -> Option<usize> {
+    Some(bytes.checked_add(ALIGNMENT)? & !(ALIGNMENT - 1))
+}
+
+/// None: it is a large object.
+#[inline(always)]
+pub fn small_size_for(bytes: usize) -> Option<usize> {
+    size_with_end(bytes).filter(|size| *size <= MAX_SMALL)
+}
+
+pub fn large_size_for(bytes: usize) -> Option<usize> {
+    size_with_end(bytes)?.checked_add(HEADER_BYTES)
 }
 
 /// # Safety
-/// `start` begins `size` bytes that only the caller uses, and `start + HEADER_BYTES` is aligned to `ALIGNMENT`.
-pub unsafe fn init(start: Address, size: usize, pointer_free: bool) -> ObjectReference {
-    // SAFETY: the header is the first word of the caller's bytes, and it is aligned to a word.
-    unsafe { start.store(size | if pointer_free { POINTER_FREE } else { 0 }) };
-    // SAFETY: the address is inside the object, aligned and not null.
-    unsafe { ObjectReference::from_raw_address_unchecked(start + HEADER_BYTES) }
+/// `start` begins `size` bytes of a hole that only the caller uses, both are multiples of `ALIGNMENT`, and the hole is in
+/// SMALL with its ENDS cleared.
+#[inline(always)]
+pub unsafe fn init_small(start: Address, size: usize, pointer_free: bool) -> ObjectReference {
+    let address = start.as_usize();
+    // SAFETY: as the caller says, and a hole is whole lines of 256 bytes, so no other thread writes these bytes.
+    unsafe {
+        ENDS.set_alone(address + size - size_of::<usize>());
+        if pointer_free {
+            ENDS.set_alone(address);
+        }
+        OBJECTS.set_alone(address);
+        ObjectReference::from_raw_address_unchecked(start)
+    }
 }
 
+/// The size of a large object with its header, and in the lowest bit whether it holds no pointers.
+const POINTER_FREE: usize = 1;
+
+/// # Safety
+/// `start` begins `size` bytes that only the caller uses, and is aligned to `ALIGNMENT`.
+pub unsafe fn init_large(start: Address, size: usize, pointer_free: bool) -> ObjectReference {
+    // SAFETY: the header is the first word of the caller's bytes, and the object is after it, aligned and not null.
+    unsafe {
+        start.store(if pointer_free {
+            size | POINTER_FREE
+        } else {
+            size
+        });
+        ObjectReference::from_raw_address_unchecked(start + HEADER_BYTES)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Layout {
-    /// What the program can use, all of it.
-    pub bytes: Range<Address>,
+    /// What the program can use of it.
+    pub bytes: usize,
     pub pointer_free: bool,
 }
 
+#[inline(always)]
+pub fn is_small(object: ObjectReference) -> bool {
+    SMALL.has(object.to_raw_address().as_usize())
+}
+
+#[inline(always)]
 pub fn layout(object: ObjectReference) -> Layout {
-    // SAFETY: `init` wrote the header of every object, and nothing changes it.
-    let header = unsafe { Model::ref_to_header(object).load::<usize>() };
-    let start = object.to_raw_address();
-    Layout {
-        bytes: start..Model::ref_to_object_start(object) + (header & SIZE_MASK),
-        pointer_free: header & POINTER_FREE != 0,
+    let address = object.to_raw_address();
+    if is_small(object) {
+        // SAFETY: the object is in SMALL.
+        unsafe {
+            Layout {
+                bytes: ENDS.size_at(address.as_usize()),
+                pointer_free: ENDS.has(address.as_usize()),
+            }
+        }
+    } else {
+        // SAFETY: `init_large` wrote it, and nothing changes it.
+        let header = unsafe { (address - HEADER_BYTES).load::<usize>() };
+        Layout {
+            bytes: (header & !POINTER_FREE) - HEADER_BYTES,
+            pointer_free: header & POINTER_FREE != 0,
+        }
     }
 }
 
@@ -69,14 +160,18 @@ impl ObjectModel<Gc> for Model {
         VMLocalForwardingBitsSpec::in_header(0);
 
     const NEED_VO_BITS_DURING_TRACING: bool = true;
-    const OBJECT_REF_OFFSET_LOWER_BOUND: isize = HEADER_BYTES as isize;
+    const OBJECT_REF_OFFSET_LOWER_BOUND: isize = 0;
 
     fn get_current_size(object: ObjectReference) -> usize {
-        layout(object).bytes.end - Self::ref_to_object_start(object)
+        object.to_raw_address() + layout(object).bytes - Self::ref_to_object_start(object)
     }
 
     fn ref_to_object_start(object: ObjectReference) -> Address {
-        object.to_raw_address() - HEADER_BYTES
+        if is_small(object) {
+            object.to_raw_address()
+        } else {
+            object.to_raw_address() - HEADER_BYTES
+        }
     }
 
     fn ref_to_header(object: ObjectReference) -> Address {

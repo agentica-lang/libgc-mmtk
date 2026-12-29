@@ -1,5 +1,6 @@
 # make              build/libgc-mmtk.a: the C API and the binding in one archive
 # make test         the tests, with this library and with the libgc of the system
+# make bench        the programs of bench/ with both libraries, and a table (two minutes)
 # make lint         cargo fmt and clippy
 # make cchecker     cchecker over every C file (needs agentica 0.31 or later, gcc, clang and clang-tidy)
 
@@ -17,10 +18,11 @@ LIBS := -lpthread -ldl -lm
 # The tests in tests/own/ are of what libgc does not promise: they run with this library alone.
 TESTS := $(patsubst tests/%.c,%,$(wildcard tests/*.c))
 OWN_TESTS := $(patsubst tests/%.c,%,$(wildcard tests/own/*.c))
-C_SOURCES := $(wildcard src/*.c tests/*.c tests/own/*.c)
-HEADERS := $(wildcard include/*.h src/*.h tests/*.h)
+BENCHES := $(patsubst bench/%.c,%,$(wildcard bench/*.c))
+C_SOURCES := $(wildcard src/*.c tests/*.c tests/own/*.c bench/*.c)
+HEADERS := $(wildcard include/*.h src/*.h tests/*.h bench/*.h)
 
-.PHONY: all test lint cchecker cchecker-clone
+.PHONY: FORCE all test bench bench-programs lint cchecker cchecker-clone
 all: $(LIB)
 
 build/%.o: src/%.c $(HEADERS)
@@ -46,6 +48,28 @@ test: $(TESTS:%=build/test/%) $(OWN_TESTS:%=build/test/%) $(TESTS:%=build/libgc-
 		if timeout 120 $$t 2> $$t.err; then echo "ok $$t"; \
 		else tail -20 $$t.err; echo "FAILED $$t"; failed="$$failed $$t"; fi; \
 	done; if [ -n "$$failed" ]; then echo "failed tests:$$failed"; exit 1; fi
+
+build/bench/%: bench/%.c $(HEADERS) $(LIB)
+	@mkdir -p $(@D)
+	$(CC) $(C_FLAGS) -Iinclude $< $(LIB) $(LIBS) -o $@
+
+# To compare with another libgc: its flags for the compiler, as `-Ipath/include path/libgc.a -lpthread -ldl`.
+BENCH_LIBGC ?= $(shell pkg-config --cflags --libs bdw-gc)
+
+build/libgc-bench/flags: FORCE
+	@mkdir -p $(@D)
+	@echo '$(BENCH_LIBGC)' | cmp -s - $@ || echo '$(BENCH_LIBGC)' > $@
+
+build/libgc-bench/%: bench/%.c $(HEADERS) build/libgc-bench/flags
+	$(CC) $(C_FLAGS) $< $(BENCH_LIBGC) -o $@
+
+bench-programs: $(BENCHES:%=build/bench/%) $(BENCHES:%=build/libgc-bench/%)
+
+# libgc marks with one thread, because the programs have one: -threads is libgc with one for each processor. -grown has
+# the rule of Agentica: collect after twice the live data, and give unused memory back as the package of libgc does.
+bench: bench-programs
+	@bench/run.py libgc-mmtk=build/bench libgc=build/libgc-bench libgc-threads=build/libgc-bench,BENCH_MARK_THREADS=1 \
+		libgc-mmtk-grown=build/bench,BENCH_GROWTH=1 libgc-grown=build/libgc-bench,BENCH_GROWTH=1,GC_UNMAP_THRESHOLD=6
 
 lint:
 	$(CARGO) fmt --manifest-path binding/Cargo.toml --check
