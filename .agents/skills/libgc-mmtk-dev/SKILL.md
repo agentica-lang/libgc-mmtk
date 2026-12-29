@@ -1,0 +1,147 @@
+---
+name: libgc-mmtk-dev
+description: >-
+  Develops libgc-mmtk, the API of the Boehm collector (libgc) on top of MMTk: its
+  C part, the Rust binding, the tests, cchecker and CI. Use when starting a phase
+  of PLAN.md, adding a function of libgc, or changing or debugging anything in
+  this repository, and before reading the source of MMTk for it. Not for programs
+  that only link the library, or for other MMTk bindings.
+---
+
+# Work on libgc-mmtk
+
+Read [PLAN.md](../../../PLAN.md) first: the phase to do, and what MMTk gives and
+does not give. This file is how to do it.
+
+## Build and test
+
+`make test` needs the libgc of the system (`pkg-config bdw-gc`). The first build
+takes one or two minutes, because a build dependency of MMTk compiles libgit2.
+
+Each test runs with this library and with the real libgc. That is the proof that
+a test asks for libgc's behavior and not for ours: when it fails with libgc, the
+test is wrong.
+
+| To | Do |
+|---|---|
+| add a test | a new `tests/NAME.c` that includes `check.h`; the Makefile finds it |
+| run one test | `make build/test/NAME build/libgc-test/NAME`, then run both files (`build/test/own/NAME` for an own one) |
+| see what a test wrote to stderr | after `make test`: `build/test/NAME.err` and `build/libgc-test/NAME.err`; it prints them only when the test fails |
+
+A test that libgc passes may still print many `GC Warning` lines there: normal
+when it fills the heap.
+
+MMTk checks what the binding gives it (sizes, alignment, bits) only with debug
+assertions. Run the tests with them after a change in `binding/`, and then build
+the normal library again (about a minute each time):
+
+```sh
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true make -B build/libgc-mmtk.a && make test
+make -B build/libgc-mmtk.a
+```
+
+When you write a test:
+
+- `tests/check.h` has `CHECK`, and lists of objects with a pattern that show two
+  objects that overlap. In a test with threads, `pthread_create` is libgc's.
+- The compiler knows what a malloc is: it removes a comparison of two results,
+  or of a result with the address of a variable. Use `volatile`, or define
+  `GC_OOM_FUNC_RETURNS_ALIAS` before the include when an out-of-memory function
+  returns memory of the program.
+- libgc collects during the test. Keep in reach (stack, static data, another
+  object) all that has to stay alive.
+- What happens at `GC_init` happens once in a process: fork for each case, as
+  `tests/limit_values.c` does.
+- Use tens of MB, not GB, and set the limit with `GC_set_max_heap_size`.
+- For a limit or a race, check a property that is true in every run (what is
+  live stays under the limit). A test that needs luck to pass is wrong. A new
+  test of a fix should fail with the library from before the fix; do not break
+  the code on purpose to see a test fail.
+
+## cchecker
+
+`make cchecker` clones the pinned version and runs it over every C file. It needs
+`agentica` on the PATH (or `AGENTICA=path`), gcc, clang and clang-tidy. CI uses
+gcc 14, clang 19 and clang-tidy 19, and another version can find other things:
+
+```sh
+make cchecker CCHECKER_FLAGS="--gcc gcc-14 --clang clang-19 --clang-tidy clang-tidy-19"
+```
+
+- Headers are not given to it: gcc fails on a header alone. It reports what it
+  finds in a header through a C file that includes it, so each header needs one.
+- There is no baseline: every finding is new. Fix it, or write
+  `/* cchecker: ignore CODE: reason */` on the line before the one it names.
+- `CC-OWN-GC-IN-STATIC` is a false positive here: libgc looks for pointers in
+  static data.
+
+## The map
+
+A call goes `include/gc.h` -> `src/gc.c` -> `src/heap.h` -> `binding/src/lib.rs`.
+
+- **C** has the public API and what needs no heap (the out-of-memory function).
+  The registers and the stack will be C too.
+- **Rust** has all that speaks with MMTk. `vm.rs` is what MMTk asks of a virtual
+  machine; `object.rs` the header and the sizes; `mutator.rs` the state of each
+  thread and the allocation; `limit.rs` the limit and the trigger; `heap.rs` the
+  options.
+- Only the `gcm_` functions of `src/heap.h` cross, with plain C types. Nothing
+  checks that the two sides agree: change `heap.h` and `lib.rs` together. A panic
+  ends the process (`panic = "abort"`).
+
+To add a function of libgc:
+
+1. Read its comment in the `gc.h` of the system, and its code in
+   [bdwgc](https://github.com/bdwgc/bdwgc) when the comment leaves a doubt.
+2. Write a test, and make it pass with libgc first.
+3. Declare it in `include/gc.h` with the types and attributes of libgc.
+4. Write it in `src/gc.c`. If it needs the heap, add a `gcm_` function.
+
+## MMTk
+
+The version is pinned, so read that source and not the web:
+`~/.cargo/registry/src/*/mmtk-<version>/`, there after the first build.
+`docs/userguide/` there has the porting guide, and `src/vm/tests/mock_tests/`
+has a small example of most of the API.
+
+| Question | Where, in `src/` |
+|---|---|
+| what the binding must give | `vm/`: `collection.rs`, `scanning.rs`, `object_model.rs`, `active_plan.rs` |
+| what the binding can call | `memory_manager.rs` |
+| what a plan does and its limits | `plan/immix/global.rs`, `plan/plan_constraints.rs` |
+| an allocation, from the call to a full heap | `util/alloc/allocator.rs` (`alloc_slow_inline`), then `policy/space.rs` (`acquire`) |
+| when it collects | `util/heap/gc_trigger.rs` |
+| which object holds an address | `util/is_mmtk_object.rs`, `util/metadata/vo_bit/`, and `find_object_from_internal_pointer` of each space in `policy/` |
+| address ranges, side metadata | `util/heap/layout/`, `util/metadata/side_metadata/` |
+| options and features | `util/options.rs`, `Cargo.toml.orig` (with comments) |
+
+Traps:
+
+- **A space gets its addresses once**, at init, from the largest heap that the
+  trigger gives (`estimate_reasonable_contiguous_extent`). It is a constant in
+  `limit.rs` and not the limit of the program: with the real limit, a program
+  that raises it later aborts with `index out of bounds` in
+  `raw_memory_freelist.rs`. A larger constant makes `GC_init` slower.
+- **Page counts are cut to `i32`** in the space of large objects. Refuse a huge
+  request before MMTk sees it.
+- **The pages are counted before the trigger is asked**: `acquire` reserves, then
+  polls. In `is_gc_required` the heap already has the new pages.
+- **A large object can take one page more** than its size says: MMTk adds the
+  alignment (`get_maximum_aligned_size`).
+- **`default-features = false` also drops `log/release_max_level_off`**, and then
+  the `trace!` calls stay in the allocation path. This is why `log` is a
+  dependency.
+- **A feature is for the whole build, a plan is an option**: `immix_non_moving`
+  is a feature, so check `cfg!(feature` before you trust what a plan does.
+- **`mmtk_init` reads no environment here** (`new_no_env_vars`): `MMTK_PLAN` and
+  the like do nothing.
+
+## A phase
+
+- One pull request for each phase, that builds and passes its tests alone.
+- Before the code, check in the source of MMTk what the phase supposes, and
+  correct PLAN.md in the same pull request. If something makes the idea fail,
+  stop and say it: that is a good result.
+- What a later phase needs to know goes in PLAN.md. How to work here goes in this
+  file.
+- A new dependency needs the owner's agreement.

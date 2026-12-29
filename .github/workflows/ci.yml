@@ -40,7 +40,8 @@ jobs:
       AGENTICA_SHA256: 2a3b23c1f16a0d365d50a3a70a7b853b0c2ee91b04c482fa48a136f95b92891b
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-14 clang-19 clang-tidy-19
+      # gcc-14 comes with the image; naming it here downloads 80 MB more, to upgrade it.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-19 clang-tidy-19
       - name: Install the pinned Agentica, which runs cchecker
         run: |
           name="agentica-$AGENTICA_VERSION-linux-x86_64"

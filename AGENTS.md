@@ -2,7 +2,8 @@
 
 The API of libgc on top of MMTk: a C part (`include/`, `src/`) and a Rust
 part, the MMTk binding (`binding/`). The Makefile lists the commands; run
-`make test`, `make lint` and `make cchecker` before a commit.
+`make test`, `make lint` and `make cchecker` before a commit. For any
+change here, load the skill `.agents/skills/libgc-mmtk-dev/`.
 
 ## Rules
 
