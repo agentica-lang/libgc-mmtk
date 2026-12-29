@@ -50,6 +50,7 @@ __attribute__((noinline)) static void reuse(uint32_t round) {
   CHECK(check_list(list) == 1000);
 }
 
+/* cchecker: ignore CC-OWN-GC-IN-STATIC: libgc looks for pointers in static data. */
 int main(void) {
   GC_init();
   static size_t sizes[LARGEST + LARGE_SIZES];

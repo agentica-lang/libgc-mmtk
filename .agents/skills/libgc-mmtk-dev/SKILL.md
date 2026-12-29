@@ -74,6 +74,15 @@ To count the collections of a program, put a breakpoint on `gcm_stop` in gdb, wi
 Many of them for little garbage means that the memory between live objects is not
 used again: run the test some ten times, since it can happen only in some runs.
 
+## Measure
+
+`make bench` runs the programs of `bench/` with this library and with libgc, in
+turns, in some two minutes: medians and ranges, with the context switches. The
+libgc is the one of the system, or another with `BENCH_LIBGC` (its flags). Its
+version matters: 8.2.8 takes 40 % more time than 8.2.12 with buffers. Run it with
+nothing beside it, and put a table that matters in `bench/results.md`. Two tables
+of different moments do not compare: use the libgc of each one.
+
 ## cchecker
 
 `make cchecker` clones the pinned version and runs it over every C file. It needs
@@ -99,8 +108,10 @@ A call goes `include/gc.h` -> `src/gc.c` -> `src/heap.h` -> `binding/src/lib.rs`
   in `gc.c`, and in `roots.c` the registers, the stack, the static data and the
   start of a thread, that Rust calls.
 - **Rust** has all that speaks with MMTk. `vm.rs` is what MMTk asks of a virtual
-  machine; `object.rs` the header and the sizes; `mutator.rs` the state of each
-  thread and the allocation; `limit.rs` the limit and when to collect;
+  machine; `object.rs` the sizes, and the header that only large objects have;
+  `bits.rs` the bit tables at the side, with what is known of an object;
+  `mutator.rs` the state of each thread and the allocation; `limit.rs` the limit
+  and when to collect; `unused.rs` gives memory back to the system;
   `world.rs` who can be stopped, and the wait between the program and MMTk's
   threads; `mark.rs` which words are pointers; `heap.rs` the options.
 - Only the `gcm_` functions of `src/heap.h` cross, with plain C types. Nothing
@@ -160,6 +171,10 @@ Traps:
   `world::request` calls it the first time.
 - **The allocation itself can collect**: what the binding notes about an object
   before MMTk returns its address is lost, or old, after that collection.
+- **`support_slot_enqueuing` is called for a whole packet** before the first
+  `scan_object_and_trace_edges` of it. `mark.rs` lives from that.
+- **An object that MMTk gives twice is lost work, one that it never gets is
+  freed**: a list of `mark.rs` that ends early (`Near`) frees live objects.
 - **Work goes in packets**: what one `scan_object_and_trace_edges` finds is a
   packet of its own if little else is there, about a microsecond each.
 - **`default-features = false` also drops `log/release_max_level_off`**, and then
