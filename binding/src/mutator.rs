@@ -76,11 +76,6 @@ fn current() -> Mine {
     }
 }
 
-/// Whether this thread uses the heap.
-pub fn is_bound() -> bool {
-    !MUTATOR.get().is_null()
-}
-
 pub fn init() {
     current();
 }

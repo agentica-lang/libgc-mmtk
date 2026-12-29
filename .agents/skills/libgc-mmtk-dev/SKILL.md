@@ -26,7 +26,7 @@ test is wrong.
 |---|---|
 | add a test | a new `tests/NAME.c` that includes `check.h`; the Makefile finds it |
 | run one test | `make build/test/NAME build/libgc-test/NAME`, then run both files (`build/test/own/NAME` for an own one) |
-| see what a test wrote to stderr | after `make test`: `build/test/NAME.err` and `build/libgc-test/NAME.err`; it prints them only when the test fails |
+| see what a test wrote to stderr | after `make test`: `build/test/NAME.err` and `build/libgc-test/NAME.err`; it prints the end of them only when the test fails, and it runs all the tests before it fails |
 
 A test that libgc passes may still print many `GC Warning` lines there: normal
 when it fills the heap.
@@ -51,6 +51,9 @@ When you write a test:
 - CI has another version of libgc (8.2.6 in Ubuntu 24.04), with other
   attributes: there `GC_size` does not take NULL. For a new function, compare its
   declaration in the tag `v8.2.6` of bdwgc.
+- `GC_malloc` has `alloc_size`, and the tests are compiled with
+  `_FORTIFY_SOURCE=3`: a write of `GC_size(p)` bytes ends the test, unless `p` is
+  `volatile`.
 - Both libraries collect during the test. Keep in reach (stack, static data, another
   object) all that has to stay alive.
 - Do not ask that one exact object dies: an old word in the stack can hold it.

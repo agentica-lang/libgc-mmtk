@@ -8,7 +8,8 @@ enum { LIVE = 4 << 20, NODE = 500 };
 static void check_sizes(void) {
   struct node *list = push(NULL, 100, 1);
   for (size_t size = 0; size < 100000; size += size / 7 + 1) {
-    void *p = GC_malloc(size);
+    /* volatile: the compiler knows that GC_malloc gives `size` bytes, and would stop a write of more. */
+    void *volatile p = GC_malloc(size);
     CHECK(p != NULL && GC_size(p) >= size && GC_size(p) <= size + size / 4 + 4096);
     memset(p, 0xff, GC_size(p));
     list = push(list, 10, (uint32_t)size + 1);

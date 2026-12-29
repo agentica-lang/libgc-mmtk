@@ -3,8 +3,8 @@
 //! Only the first thread that uses the library can be stopped. When a second one comes nothing is collected any more,
 //! also after it ends: it may have left the only pointer to an object where nobody looks, as in its result.
 
-use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
+use std::io::{Write, stderr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -14,7 +14,6 @@ use mmtk::util::{Address, VMThread};
 use mmtk::{MMTK, Mutator};
 
 use crate::vm::Gc;
-use crate::{limit, mutator};
 
 unsafe extern "C" {
     pub safe fn gcm_is_main_thread() -> bool;
@@ -53,7 +52,11 @@ impl Obstacle {
             Obstacle::OtherStack => "the program runs on a stack that it made",
             Obstacle::NoWorkers => "the system gives no thread to collect with",
         };
-        eprintln!("libgc-mmtk: cannot collect, so the heap only grows: {why}");
+        // Not eprintln, which ends the program when it cannot write.
+        let _ = writeln!(
+            stderr(),
+            "libgc-mmtk: cannot collect, so the heap only grows: {why}"
+        );
     }
 }
 
@@ -76,7 +79,8 @@ struct World {
     mutator: *mut Mutator<Gc>,
     roots: Vec<Range<Address>>,
     stack_known: bool,
-    has_workers: bool,
+    /// The process that has MMTk's threads.
+    workers_in: Option<u32>,
 }
 
 // SAFETY: the pointer is used only while its thread is stopped, by MMTk's threads.
@@ -88,7 +92,7 @@ static WORLD: Mutex<World> = Mutex::new(World {
     mutator: std::ptr::null_mut(),
     roots: Vec::new(),
     stack_known: false,
-    has_workers: false,
+    workers_in: None,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -110,6 +114,8 @@ pub fn join(bind: impl FnOnce() -> *mut Mutator<Gc>) -> *mut Mutator<Gc> {
     world.threads += 1;
     if world.threads == 1 {
         world.mutator = mutator;
+        // It fails only without memory. Then `workers_in` still tells almost every child.
+        let _ = pthread_atfork(None, None, Some(in_child));
         world.stack_known = gcm_find_stack();
         if !world.stack_known {
             Obstacle::UnknownStack.warn();
@@ -120,7 +126,10 @@ pub fn join(bind: impl FnOnce() -> *mut Mutator<Gc>) -> *mut Mutator<Gc> {
 
 impl World {
     fn obstacle(&self) -> Option<Obstacle> {
-        if FORKED.load(Ordering::Relaxed) {
+        // The pid is for a child of _Fork or of the system call, where no handler runs, and the handler for a child with
+        // the same pid in another namespace.
+        let elsewhere = self.workers_in.is_some_and(|id| id != std::process::id());
+        if elsewhere || FORKED.load(Ordering::Relaxed) {
             Some(Obstacle::Forked)
         } else if NO_WORKERS.load(Ordering::Relaxed) {
             Some(Obstacle::NoWorkers)
@@ -144,13 +153,8 @@ pub fn can_collect() -> bool {
 /// True: the calling thread has to ask MMTk for a collection now.
 pub fn request(mmtk: &'static MMTK<Gc>) -> bool {
     let mut world = lock();
-    if !world.has_workers && world.obstacle().is_none() {
-        world.has_workers = true;
-        // If it fails, for lack of memory, a child would wait for ever: better never to collect.
-        if pthread_atfork(Some(before_fork), Some(in_parent), Some(in_child)) != 0 {
-            NO_WORKERS.store(true, Ordering::Relaxed);
-            return false;
-        }
+    if world.workers_in.is_none() && world.obstacle().is_none() {
+        world.workers_in = Some(std::process::id());
         memory_manager::initialize_collection(mmtk, VMThread::UNINITIALIZED);
     }
     if let Some(obstacle) = world.obstacle() {
@@ -225,29 +229,14 @@ pub fn start_thread(run: impl FnOnce() + Send + 'static) {
     }
 }
 
-type Locks = (limit::Large, MutexGuard<'static, World>);
-
-thread_local! {
-    static DURING_FORK: RefCell<Option<Locks>> = const { RefCell::new(None) };
-}
-
-/// A thread that does not use the library can fork while the other one collects: the child would have the locks taken
-/// and the collection without an end. So the fork waits. A thread that uses the library is not collecting now, and it
-/// must not wait: a signal handler that forks can have interrupted its collection.
-extern "C" fn before_fork() {
-    if !mutator::is_bound() {
-        let large = limit::lock_large();
-        let world = wait_while(|phase| *phase != Phase::Running);
-        // It fails when the thread is ending: then the fork does not wait.
-        let _ = DURING_FORK.try_with(|locks| locks.replace(Some((large, world))));
-    }
-}
-
-extern "C" fn in_parent() {
-    let _ = DURING_FORK.try_with(RefCell::take);
-}
-
+/// A child has no copy of MMTk's threads. If the parent had none yet, the child can start its own.
 extern "C" fn in_child() {
-    FORKED.store(true, Ordering::Relaxed);
-    in_parent();
+    // The lock is taken only if another thread was in the library, and then `gc.h` says not to use it here.
+    let forked = WORLD.try_lock().map_or(true, |mut world| {
+        world.phase = Phase::Running;
+        world.workers_in.is_some()
+    });
+    if forked {
+        FORKED.store(true, Ordering::Relaxed);
+    }
 }

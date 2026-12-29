@@ -31,6 +31,11 @@ For phase 3, what phase 2 found and did not solve:
 - **An allocation of a small object that returns NULL costs two collections.**
   Only MMTk knows if there is a hole left, and it looks for a block after it.
 
+The memory numbers of phase 3 must come from the resident size of the process and
+not from `GC_get_heap_size`. That does not count the gaps between large objects:
+with objects of 1 MB, every other one freed, and then objects of 2 MB, the
+process has more than it says.
+
 What to try in phase 3, in this order. These are claims of a review that measured
 nothing:
 
@@ -91,8 +96,12 @@ Read in the source of `mmtk` 0.33.0. Nothing there makes the idea fail.
   that it moves from one object to another can be missed. `gc.h` says it to the
   programs.
 - **Fork.** The child has no thread of MMTk, so it collects only if the parent
-  never did. A thread that does not use the library waits for the end of a
-  collection before it forks. `prepare_to_fork` and `after_fork` are for phase 4.
+  never did. A program with one thread may fork and its child may allocate. For
+  the rest `gc.h` says not to use the library in the child, and phase 4 has to
+  answer: a small allocation of another thread can hold MMTk's own locks; a
+  thread that uses the library can fork while another is in `alloc_large`; and
+  a handler that waits before the fork can deadlock with those of the program,
+  by their order. `prepare_to_fork` and `after_fork` are MMTk's part.
 - **Other stacks.** On a stack that the program made (a coroutine) nothing is
   collected, because the binding does not know its bounds. libgc has functions
   to tell it the stack.
@@ -120,9 +129,9 @@ Read in the source of `mmtk` 0.33.0. Nothing there makes the idea fail.
   most). A program under `ulimit -v` cannot start.
 - **Free memory stays in the process.** The limit and the policy count the pages
   in use, and what the small objects free does not serve the large ones, so a
-  process can have up to twice its limit (`GC_get_heap_size` says it). Neither Immix nor the space of large
-  objects gives free pages back, so a process stays at its largest size. libgc
-  does give them back, and a program such as Agentica needs that by default, so
+  process can have twice its limit, and more with gaps between large objects.
+  Neither Immix nor the space of large objects gives free pages back, so a
+  process stays at its largest size. libgc does give them back, and a program such as Agentica needs that by default, so
   it can decide the experiment and it is part of phase 3. Two ways, neither
   tried: `MADV_DONTNEED` where MMTk releases a block or pages (`release_block`,
   `release_pages`), in a patched crate; or from the binding, walking the gaps

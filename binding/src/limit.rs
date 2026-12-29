@@ -83,7 +83,9 @@ pub fn has_room_for_small() -> bool {
 
 /// Of 32 KB, where MMTk puts small objects.
 pub fn has_room_for_block() -> bool {
-    const PAGES: usize = 9; // One for its metadata.
+    // 8, and each of its metadata tables can take one more. More than enough: then it looks in all the holes a little
+    // early. With less, MMTk could refuse the block before all the holes were seen.
+    const PAGES: usize = 16;
     heap::get().get_plan().get_reserved_pages() + PAGES <= max_pages()
 }
 

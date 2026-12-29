@@ -1,4 +1,5 @@
 /* When the program cannot be stopped nothing is collected: the heap grows up to its limit and nothing is lost. */
+#define _GNU_SOURCE
 #include "check.h"
 
 #include <pthread.h>
@@ -6,6 +7,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -79,32 +81,42 @@ static void in_a_child(void) {
   check_grew(fill());
 }
 
+/* A program with one thread forks after some collections: both go on, and what they had stays. */
 static void after_a_fork(void) {
-  GC_gcollect();
-  run(in_a_child);
+  struct node *list = push(push(NULL, 100, 1), 5000, 2);
+  CHECK(list != NULL);
+  for (int i = 0; i < 3; i++) {
+    CHECK(fill() >= (size_t)LIMIT * 4);
+    run(in_a_child);
+    CHECK(check_list(list) == 2);
+  }
+  /* A child where no handler of fork runs. */
+  pid_t child = (pid_t)syscall(SYS_fork);
+  CHECK(child >= 0);
+  if (child == 0) {
+    check_grew(fill());
+    _exit(check_list(list) == 2 ? 0 : 1);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child);
+  CHECK(status == 0);
+}
+
+static void still_collects(void) {
   CHECK(fill() >= (size_t)LIMIT * 4);
 }
 
-/* A thread that does not use the library forks while the other one collects. The child must be able to allocate. */
-static atomic_bool forked;
-
-static void *fork_many(void *arg) {
-  (void)arg;
-  for (int i = 0; i < 50; i++) {
-    run(in_a_child);
-  }
-  atomic_store(&forked, true);
-  return NULL;
+/* As a daemon does: the child of a parent that never collected collects. */
+static void before_collecting(void) {
+  CHECK(GC_malloc(1000) != NULL);
+  run(still_collects);
+  still_collects();
 }
 
-static void during_collections(void) {
-  GC_gcollect();
-  pthread_t thread;
-  CHECK(pthread_create(&thread, NULL, fork_many, NULL) == 0);
-  while (!atomic_load(&forked)) {
-    GC_gcollect();
-  }
-  CHECK(pthread_join(thread, NULL) == 0);
+/* The warning cannot be written, and the program goes on. */
+static void without_stderr(void) {
+  CHECK(freopen("/dev/full", "w", stderr) != NULL && fileno(stderr) == STDERR_FILENO);
+  after_a_thread();
 }
 
 static void set_limit(int resource, rlim_t value) {
@@ -167,7 +179,8 @@ int main(void) {
   run(after_a_thread);
   run(in_a_coroutine);
   run(after_a_fork);
-  run(during_collections);
+  run(before_collecting);
+  run(without_stderr);
   run(without_more_threads);
   run(with_a_larger_stack);
   return 0;
